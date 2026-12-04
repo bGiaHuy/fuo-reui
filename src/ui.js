@@ -879,6 +879,9 @@
         const res = await openInGoogleAIMode(target, submission);
         if (res.mode === 'extension') {
           submission.message = 'Đã mở Google AI Mode và nạp câu hỏi (nhấn Ctrl+V nếu ảnh chưa tự gắn).';
+        } else if (res.handoffSaved) {
+          submission.message = 'Đã mở Google AI Mode và nạp câu hỏi'
+            + (res.copied ? ' (đã copy ảnh dự phòng — nhấn Ctrl+V nếu ảnh chưa tự gắn).' : ' (nhấn Ctrl+V nếu ảnh chưa tự gắn).');
         } else {
           submission.message = res.copied
             ? 'Đã copy ảnh câu hỏi và mở Google AI Mode — nhấn Ctrl+V để dán.'

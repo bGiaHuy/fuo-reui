@@ -10,6 +10,7 @@
 // @updateURL    https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js
 // @downloadURL  https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js
 // @match        https://fuoverflow.com/*
+// @match        https://www.google.com/search*
 // @grant        GM_addStyle
 // @grant        GM_getValue
 // @grant        GM_setValue

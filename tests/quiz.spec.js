@@ -794,7 +794,7 @@ test('Google AI button sends handoff in extension mode, obeys Q shortcut and dis
   await expect(p.getByRole('button', { name: 'Google AI', exact: true })).toBeDisabled();
 });
 
-test('Google AI button copies PNG and opens Google AI Mode in userscript fallback mode', async ({ page }) => {
+test('Google AI button saves handoff, copies PNG, and opens Google AI Mode in userscript mode', async ({ page }) => {
   const p = await fixture(page, { counts: { A: 2, B: 0, C: 0, D: 0 }, totalVoters: 2 });
   await page.evaluate(() => {
     window.openedUrls = [];
@@ -816,13 +816,18 @@ test('Google AI button copies PNG and opens Google AI Mode in userscript fallbac
     });
   });
   await p.getByRole('button', { name: 'Google AI', exact: true }).click();
-  await expect(p).toContainText('Đã copy ảnh câu hỏi và mở Google AI Mode');
+  await expect(p).toContainText('Đã mở Google AI Mode và nạp câu hỏi');
   expect(await page.evaluate(() => window.openedUrls[0])).toEqual({
-    url: 'https://www.google.com/search?udm=50',
+    url: 'https://www.google.com/search?udm=50&fuo_ai=1',
     target: 'fuo-google-ai',
     features: 'noopener'
   });
   expect(await page.evaluate(() => window.copiedTypes)).toEqual(['image/png']);
+  const handoff = await page.evaluate(() => gmStore.fuoGoogleAIHandoff);
+  expect(handoff.imageDataUrl).toMatch(/^data:image\/png;base64,/);
+  expect(handoff.questionTitle).toBe('Q1');
+  expect(handoff.prompt).toContain('Giải câu hỏi trắc nghiệm');
+  expect(Number.isFinite(handoff.createdAt)).toBe(true);
 });
 
 test('google-ai content script attaches image, fills prompt, strips fuo_ai and ignores normal searches', async ({ page }) => {
@@ -886,6 +891,106 @@ test('google-ai content script attaches image, fills prompt, strips fuo_ai and i
   expect(await page.evaluate(() => window.fileChanged)).toBe(true);
   expect(await page.evaluate(() => document.querySelector('input[type="file"]').files[0]?.name)).toBe('question.png');
   expect(await page.evaluate(() => Boolean(window.storageData.fuoGoogleAIHandoff))).toBe(false);
+});
+
+test('userscript auto-attaches image on google.com udm=50 without leaking FUO UI and ignores normal searches', async ({ page }) => {
+  await page.route('https://www.google.com/**', route => route.fulfill({ contentType: 'text/html', body: '<html><body></body></html>' }));
+
+  // Normal search without udm=50&fuo_ai=1 must do nothing
+  await page.goto('https://www.google.com/search?q=normal+query');
+  await page.evaluate(() => {
+    window.gmStore = {
+      fuoGoogleAIHandoff: {
+        imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        mimeType: 'image/png',
+        prompt: 'Should not inject',
+        questionTitle: 'Q1',
+        createdAt: Date.now()
+      }
+    };
+    window.GM_addStyle = css => { const s = document.createElement('style'); s.textContent = css; document.head.append(s); };
+    window.GM_getResourceText = () => '';
+    window.GM_getValue = (k, v) => Object.hasOwn(gmStore, k) ? gmStore[k] : v;
+    window.GM_setValue = (k, v) => { gmStore[k] = v; };
+    window.GM_registerMenuCommand = () => {};
+    document.body.innerHTML = '<textarea aria-label="Ask anything"></textarea>';
+  });
+  await page.addScriptTag({ content: script });
+  await expect(page.locator('textarea')).toHaveValue('');
+  expect(await page.evaluate(() => Boolean(window.gmStore.fuoGoogleAIHandoff))).toBe(true);
+  expect(await page.locator('.fuo-quiz').count()).toBe(0);
+
+  // Handoff URL udm=50&fuo_ai=1 must consume GM handoff, attach image, fill prompt, and isolate FUO UI
+  await page.goto('https://www.google.com/search?udm=50&fuo_ai=1');
+  await page.evaluate(() => {
+    window.gmStore = {
+      fuoGoogleAIHandoff: {
+        imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        mimeType: 'image/png',
+        prompt: 'Giải câu hỏi trắc nghiệm trong ảnh này.',
+        questionTitle: 'Q49',
+        createdAt: Date.now()
+      }
+    };
+    window.GM_addStyle = css => { const s = document.createElement('style'); s.textContent = css; document.head.append(s); };
+    window.GM_getResourceText = () => '';
+    window.GM_getValue = (k, v) => Object.hasOwn(gmStore, k) ? gmStore[k] : v;
+    window.GM_setValue = (k, v) => { gmStore[k] = v; };
+    window.GM_registerMenuCommand = () => {};
+    window.fileChanged = false;
+    document.body.innerHTML = '<form><input type="file" accept="image/*"><textarea aria-label="Hỏi bất cứ điều gì"></textarea></form>';
+    document.querySelector('input[type="file"]').addEventListener('change', () => { window.fileChanged = true; });
+  });
+  await page.addScriptTag({ content: script });
+  await expect(page.locator('textarea')).toHaveValue('Giải câu hỏi trắc nghiệm trong ảnh này.');
+  await expect(page.locator('.fuo-google-ai-toast')).toContainText('Đã nạp Q49 vào Google AI Mode');
+  expect(await page.evaluate(() => location.search)).toBe('?udm=50');
+  expect(await page.evaluate(() => window.fileChanged)).toBe(true);
+  expect(await page.evaluate(() => document.querySelector('input[type="file"]').files[0]?.name)).toBe('question.png');
+  expect(await page.evaluate(() => window.gmStore.fuoGoogleAIHandoff)).toBeNull();
+  expect(await page.locator('.fuo-quiz').count()).toBe(0);
+  expect(await page.locator('style').count()).toBe(0);
+});
+
+test('google-ai falls back to paste and verifies image preview when composer has no file input', async ({ page }) => {
+  const googleAiScript = fs.readFileSync('extension/google-ai.js', 'utf8');
+  await page.route('https://www.google.com/**', route => route.fulfill({ contentType: 'text/html', body: '<html><body></body></html>' }));
+  await page.goto('https://www.google.com/search?udm=50&fuo_ai=1');
+  await page.evaluate(() => {
+    window.storageData = {
+      fuoGoogleAIHandoff: {
+        imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        mimeType: 'image/png',
+        prompt: 'Giải câu hỏi qua paste.',
+        questionTitle: 'Q12',
+        createdAt: Date.now()
+      }
+    };
+    window.chrome = {
+      storage: {
+        local: {
+          get: (_k, cb) => cb({ ...window.storageData }),
+          remove: k => delete window.storageData[k]
+        }
+      }
+    };
+    window.pastedFileName = '';
+    document.body.innerHTML = '<form><div role="textbox" contenteditable="true" aria-label="Ask anything"></div></form>';
+    const box = document.querySelector('[role="textbox"]');
+    box.addEventListener('paste', e => {
+      const f = e.clipboardData?.files?.[0];
+      if (!f) return;
+      window.pastedFileName = f.name;
+      const preview = document.createElement('img');
+      preview.src = 'data:image/png;base64,iVBORw0KGgo=';
+      box.closest('form').append(preview);
+    });
+  });
+  await page.addScriptTag({ content: googleAiScript });
+  await expect(page.locator('.fuo-google-ai-toast')).toContainText('Đã nạp Q12 vào Google AI Mode');
+  expect(await page.evaluate(() => window.pastedFileName)).toBe('question.png');
+  await expect(page.locator('[role="textbox"]')).toHaveText('Giải câu hỏi qua paste.');
+  await expect(page.locator('form img[src^="data:image/"]')).toHaveCount(1);
 });
 
 test('extension popup activates on /media/* pages as well as /threads/*', async ({ page }) => {

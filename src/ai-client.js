@@ -734,18 +734,30 @@
     const imagePayload = await prepareImagePayload(target.image);
     const selected = normalize(submission?.selected || '');
     const prompt = buildGoogleAIPrompt(selected);
+    const handoff = {
+      imageDataUrl: imagePayload.dataUrl,
+      mimeType: imagePayload.mimeType,
+      prompt,
+      questionTitle: target.title || '',
+      createdAt: Date.now()
+    };
     const copied = await copyImageToClipboard(imagePayload);
     if (typeof window.__fuoOpenGoogleAI === 'function') {
-      await window.__fuoOpenGoogleAI({
-        imageDataUrl: imagePayload.dataUrl,
-        mimeType: imagePayload.mimeType,
-        prompt,
-        questionTitle: target.title || ''
-      });
-      return { mode: 'extension', copied };
+      await window.__fuoOpenGoogleAI(handoff);
+      return { mode: 'extension', copied, handoffSaved: true };
     }
-    window.open('https://www.google.com/search?udm=50', 'fuo-google-ai', 'noopener');
-    return { mode: 'userscript', copied };
+    let handoffSaved = false;
+    if (typeof GM_setValue === 'function') {
+      try {
+        GM_setValue('fuoGoogleAIHandoff', handoff);
+        handoffSaved = true;
+      } catch {}
+    }
+    const targetUrl = handoffSaved
+      ? 'https://www.google.com/search?udm=50&fuo_ai=1'
+      : 'https://www.google.com/search?udm=50';
+    window.open(targetUrl, 'fuo-google-ai', 'noopener');
+    return { mode: 'userscript', copied, handoffSaved };
   }
 
   function buildChatMessages(imagePayload, selectionText) {

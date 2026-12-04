@@ -21,6 +21,8 @@
 // @require      https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js
 // @resource     katexCSS https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css
 // @connect      cdn.fuoverflow.com
+// @connect      cdn.jsdelivr.net
+// @connect      tessdata.projectnaptha.com
 // @connect      api.deepseek.com
 // @connect      api.openai.com
 // @connect      api.anthropic.com
@@ -133,7 +135,7 @@
   const persistedOcrCache = sanitizeOcrCache(GM_getValue('fuoOcrTypeCache', {}));
   let ocrCacheDirty = false;
   function rememberOcrType(cacheKey, value) {
-    if (!cacheKey || (value !== 'single' && value !== 'multiple')) return;
+    if (!cacheKey || cacheKey.startsWith('blob:') || cacheKey.startsWith('data:') || (value !== 'single' && value !== 'multiple')) return;
     if (persistedOcrCache[cacheKey] === value) return;
     const keys = Object.keys(persistedOcrCache);
     if (keys.length >= MAX_OCR_CACHE) delete persistedOcrCache[keys[0]];
@@ -158,8 +160,13 @@
   }
 
   function stableImageURL(value) {
-    try { const url = new URL(value, location.href); return url.origin + url.pathname; }
-    catch { return ''; }
+    try {
+      const url = new URL(value, location.href);
+      if (url.protocol === 'blob:' || url.protocol === 'data:') return url.href;
+      return url.origin + url.pathname;
+    } catch {
+      return '';
+    }
   }
 
   function discoverQuestions(ctx, target) {
@@ -1833,20 +1840,44 @@
   }
 
   // Bound worker startup and recognition so failed CDN/worker loads remain retryable.
-  function ocrTimeout(promise, onTimeout) {
+  function ocrTimeout(promise, label, onTimeout) {
     let timer;
     return Promise.race([promise, new Promise((_, reject) => {
       timer = setTimeout(() => {
         onTimeout?.();
-        reject(new Error('OCR timeout'));
+        reject(new Error((label || 'OCR') + ' timed out after 60s.'));
       }, 60000);
     })]).finally(() => clearTimeout(timer));
   }
 
+  const AI_BRIDGE_LOG_PREFIX = '[AI_CONTEXT_BRIDGE]';
+  function logBridge(level, event, details) {
+    const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.info;
+    try {
+      if (details !== undefined) fn.call(console, AI_BRIDGE_LOG_PREFIX, event, details);
+      else fn.call(console, AI_BRIDGE_LOG_PREFIX, event);
+    } catch {}
+  }
+
+  const TESSERACT_WORKER_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js';
+  const TESSERACT_CORE_SIMD_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1/tesseract-core-simd-lstm.wasm.js';
+  const TESSERACT_CORE_FALLBACK_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1/tesseract-core-lstm.wasm.js';
+  const TESSERACT_LANG_URLS = Object.freeze({
+    eng: Object.freeze([
+      'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz',
+      'https://tessdata.projectnaptha.com/4.0.0/eng.traineddata.gz'
+    ]),
+    vie: Object.freeze([
+      'https://cdn.jsdelivr.net/npm/@tesseract.js-data/vie/4.0.0_best_int/vie.traineddata.gz',
+      'https://tessdata.projectnaptha.com/4.0.0/vie.traineddata.gz'
+    ])
+  });
+
   const typeCache = new Map();
   const ocrTextCache = new Map();
   const ocrTextValues = new Map();
-  let ocrWorker;
+  let ocrWorker = null;
+  let ocrAssetBundlePromise = null;
   let ocrQueue = Promise.resolve();
 
   function cleanOcrText(raw) {
@@ -1859,45 +1890,222 @@
       .trim();
   }
 
+  function getImageSrc(image) {
+    return image?.currentSrc || image?.src || '';
+  }
+
   function getCachedOcrText(image) {
-    const url = image?.src;
+    const url = getImageSrc(image);
     if (!url) return null;
     const cacheKey = stableImageURL(url) || url;
     return ocrTextValues.has(cacheKey) ? ocrTextValues.get(cacheKey) : null;
   }
 
-  function recognizeImageText(image) {
-    const url = image?.src;
-    if (!url) return Promise.reject(new Error('Ảnh chưa tải xong.'));
+  function formatOcrError(stage, error) {
+    const raw = typeof error?.message === 'string' ? error.message.trim() : String(error || '').trim();
+    const detail = raw && raw !== '[object Object]' ? raw : 'Unknown error';
+    if (detail.startsWith('OCR failed during ')) return new Error(detail);
+    return new Error('OCR failed during ' + stage + ': ' + detail);
+  }
+
+  function supportsWasmSimd() {
+    try {
+      return typeof WebAssembly === 'object' && typeof WebAssembly.validate === 'function'
+        && WebAssembly.validate(new Uint8Array([
+          0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+          0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+          0x03, 0x02, 0x01, 0x00,
+          0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0x26, 0x0b
+        ]));
+    } catch {
+      return false;
+    }
+  }
+
+  function gmFetchOcrAsset(url, responseType, timeoutMs = 30000) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        reject(new Error('GM_xmlhttpRequest is unavailable to fetch ' + url));
+        return;
+      }
+      try {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url,
+          ...(responseType ? { responseType } : {}),
+          anonymous: true,
+          timeout: timeoutMs,
+          onload(result) {
+            if (result?.status !== 200) {
+              reject(new Error('HTTP ' + (result?.status ?? 'unknown') + ' fetching ' + url));
+              return;
+            }
+            if (responseType === 'blob') {
+              if (result.response instanceof Blob && result.response.size > 0) {
+                resolve(result.response);
+              } else {
+                reject(new Error('Empty or non-blob response from ' + url));
+              }
+              return;
+            }
+            if (typeof result.responseText === 'string' && result.responseText.length > 0) {
+              resolve(result.responseText);
+            } else {
+              reject(new Error('Empty script response from ' + url));
+            }
+          },
+          onerror(err) {
+            const detail = typeof err?.error === 'string' ? err.error : typeof err?.message === 'string' ? err.message : 'Network error';
+            reject(new Error(detail + ' fetching ' + url));
+          },
+          ontimeout() {
+            reject(new Error('Timeout (' + Math.round(timeoutMs / 1000) + 's) fetching ' + url));
+          }
+        });
+      } catch (err) {
+        reject(new Error((err?.message || 'Request error') + ' fetching ' + url));
+      }
+    });
+  }
+
+  async function fetchAssetWithFallback(urls, responseType) {
+    let lastError = null;
+    for (const url of urls) {
+      try {
+        return await gmFetchOcrAsset(url, responseType);
+      } catch (err) {
+        lastError = err;
+        logBridge('warn', 'ocr-asset-fallback', { url, error: err?.message || String(err) });
+      }
+    }
+    throw lastError || new Error('Failed to fetch OCR asset.');
+  }
+
+  function loadOcrAssetBundle() {
+    if (ocrAssetBundlePromise) return ocrAssetBundlePromise;
+    const coreUrls = supportsWasmSimd()
+      ? [TESSERACT_CORE_SIMD_URL, TESSERACT_CORE_FALLBACK_URL]
+      : [TESSERACT_CORE_FALLBACK_URL];
+    ocrAssetBundlePromise = Promise.all([
+      gmFetchOcrAsset(TESSERACT_WORKER_URL, ''),
+      fetchAssetWithFallback(coreUrls, ''),
+      fetchAssetWithFallback(TESSERACT_LANG_URLS.eng, 'blob'),
+      fetchAssetWithFallback(TESSERACT_LANG_URLS.vie, 'blob')
+    ]).then(([workerJs, coreJs, engBlob, vieBlob]) => ({ workerJs, coreJs, engBlob, vieBlob }))
+      .catch(err => {
+        ocrAssetBundlePromise = null;
+        throw err;
+      });
+    return ocrAssetBundlePromise;
+  }
+
+  async function createCspSafeOcrWorker() {
+    if (typeof Tesseract === 'undefined' || typeof Tesseract.createWorker !== 'function') {
+      throw new Error('Tesseract.js library is not loaded.');
+    }
+    const useCspBundle = typeof Tesseract.createScheduler === 'function' && typeof GM_xmlhttpRequest === 'function';
+    if (!useCspBundle) {
+      logBridge('info', 'ocr-worker-init', { mode: 'standard' });
+      return Tesseract.createWorker('eng+vie', 1, {
+        workerPath: TESSERACT_WORKER_URL,
+        corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
+        langPath: 'https://tessdata.projectnaptha.com/4.0.0',
+        workerBlobURL: true
+      });
+    }
+
+    logBridge('info', 'ocr-worker-init', { mode: 'csp-blob-bundle' });
+    const { workerJs, coreJs, engBlob, vieBlob } = await loadOcrAssetBundle();
+    const langPrefix = 'https://fuo-local-tessdata.invalid/';
+    const langMap = {
+      'eng.traineddata.gz': URL.createObjectURL(engBlob),
+      'vie.traineddata.gz': URL.createObjectURL(vieBlob)
+    };
+    const prelude = [
+      '(function(){',
+      '  var langMap = ' + JSON.stringify(langMap) + ';',
+      '  var prefix = ' + JSON.stringify(langPrefix) + ';',
+      '  var origFetch = self.fetch.bind(self);',
+      '  self.fetch = function(input, init) {',
+      '    var u = typeof input === "string" ? input : (input && input.url) || "";',
+      '    if (u.indexOf(prefix) === 0) {',
+      '      var name = u.slice(prefix.length);',
+      '      if (Object.prototype.hasOwnProperty.call(langMap, name)) return origFetch(langMap[name], init);',
+      '    }',
+      '    return origFetch(input, init);',
+      '  };',
+      '})();'
+    ].join('\n');
+    const workerBlobUrl = URL.createObjectURL(new Blob([prelude, '\n', coreJs, '\n;\n', workerJs], { type: 'application/javascript' }));
+    try {
+      return await Tesseract.createWorker('eng+vie', 1, {
+        workerPath: workerBlobUrl,
+        langPath: langPrefix.slice(0, -1),
+        workerBlobURL: false
+      });
+    } finally {
+      URL.revokeObjectURL(workerBlobUrl);
+      for (const blobUrl of Object.values(langMap)) URL.revokeObjectURL(blobUrl);
+    }
+  }
+
+  function recognizeImageText(image, options = {}) {
+    const url = getImageSrc(image);
+    if (!url) return Promise.reject(new Error('Question image source is empty or not loaded yet.'));
     const cacheKey = stableImageURL(url) || url;
-    if (ocrTextCache.has(cacheKey)) return ocrTextCache.get(cacheKey);
+    if (!options.force && ocrTextValues.has(cacheKey)) {
+      logBridge('info', 'ocr-cache-hit', { cacheKey });
+      return Promise.resolve(ocrTextValues.get(cacheKey));
+    }
+    if (!options.force && ocrTextCache.has(cacheKey)) {
+      logBridge('info', 'ocr-dedup-hit', { cacheKey });
+      return ocrTextCache.get(cacheKey);
+    }
     const task = ocrQueue.then(async () => {
+      const startedAt = Date.now();
+      let payload;
+      try {
+        payload = await prepareImagePayload(image);
+      } catch (error) {
+        const formatted = formatOcrError('image loading', error);
+        logBridge('error', 'ocr-error', { stage: 'image-load', url: cacheKey, error: formatted.message });
+        throw formatted;
+      }
+
       if (!ocrWorker) {
-        ocrWorker = Promise.resolve().then(() => Tesseract.createWorker('eng+vie', 1, {
-          workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js',
-          corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
-          langPath: 'https://tessdata.projectnaptha.com/4.0.0',
-          workerBlobURL: true
-        }));
+        ocrWorker = Promise.resolve().then(() => createCspSafeOcrWorker());
       }
       let worker;
       try {
         const startup = ocrWorker;
-        worker = await ocrTimeout(startup, () => {
+        worker = await ocrTimeout(startup, 'OCR worker initialization', () => {
           startup.then(w => w.terminate()).catch(() => {});
         });
-        const payload = await prepareImagePayload(image);
-        const { data } = await ocrTimeout(worker.recognize(payload.dataUrl));
+      } catch (error) {
+        ocrWorker = null;
+        if (worker) Promise.resolve(worker.terminate()).catch(() => {});
+        const formatted = formatOcrError('worker initialization', error);
+        logBridge('error', 'ocr-error', { stage: 'worker-init', url: cacheKey, error: formatted.message });
+        throw formatted;
+      }
+
+      try {
+        const { data } = await ocrTimeout(worker.recognize(payload.dataUrl), 'OCR recognition');
         const text = cleanOcrText(data?.text || '');
-        const detected = multipleInstruction(text) ? 'multiple' : 'single';
-        rememberOcrType(cacheKey, detected);
         ocrTextValues.set(cacheKey, text);
-        if (!typeCache.has(cacheKey)) typeCache.set(cacheKey, Promise.resolve(detected));
+        logBridge('info', 'ocr-success', {
+          url: cacheKey,
+          chars: text.length,
+          mimeType: payload.mimeType,
+          durationMs: Date.now() - startedAt
+        });
         return text;
       } catch (error) {
         ocrWorker = null;
         if (worker) Promise.resolve(worker.terminate()).catch(() => {});
-        throw new Error('Không OCR được ảnh. Bấm Thử lại phân loại.');
+        const formatted = formatOcrError('text recognition', error);
+        logBridge('error', 'ocr-error', { stage: 'recognize', url: cacheKey, error: formatted.message });
+        throw formatted;
       }
     });
     ocrTextCache.set(cacheKey, task);
@@ -1907,14 +2115,14 @@
   }
 
   function classifyImage(image, hooks) {
-    const url = image?.src;
-    if (!url) return Promise.reject(new Error('Ảnh chưa tải xong.'));
+    const url = getImageSrc(image);
+    if (!url) return Promise.reject(new Error('Question image source is empty or not loaded yet.'));
     const cacheKey = stableImageURL(url) || url;
     if (typeCache.has(cacheKey)) {
       if (ocrTextValues.has(cacheKey)) hooks?.onSuccess?.(ocrTextValues.get(cacheKey));
       return typeCache.get(cacheKey);
     }
-    if (persistedOcrCache[cacheKey]) {
+    if (!cacheKey.startsWith('blob:') && !cacheKey.startsWith('data:') && persistedOcrCache[cacheKey]) {
       const hit = Promise.resolve(persistedOcrCache[cacheKey]);
       typeCache.set(cacheKey, hit);
       return hit;
@@ -1922,8 +2130,10 @@
     hooks?.onStart?.();
     const task = recognizeImageText(image).then(
       text => {
+        const detected = multipleInstruction(text) ? 'multiple' : 'single';
+        rememberOcrType(cacheKey, detected);
         hooks?.onSuccess?.(text);
-        return multipleInstruction(text) ? 'multiple' : 'single';
+        return detected;
       },
       error => {
         hooks?.onError?.(error);
@@ -1937,6 +2147,7 @@
 
   function isAllowedImageUrl(url) {
     if (url.protocol === 'blob:') return true;
+    if (url.protocol === 'data:') return url.href.startsWith('data:image/');
     if (url.origin !== 'null' && url.origin === location.origin) return true;
     return url.protocol === 'https:' && (url.hostname === 'cdn.fuoverflow.com' || url.hostname === 'fuoverflow.com');
   }
@@ -1954,18 +2165,19 @@
             if (result?.status === 200 && result.response instanceof Blob) {
               resolve(result.response);
             } else {
-              reject(new Error('Không tải được ảnh câu hỏi.'));
+              reject(new Error('Không tải được ảnh câu hỏi (HTTP ' + (result?.status ?? 'unknown') + ').'));
             }
           },
-          onerror() {
-            reject(new Error('Không tải được ảnh câu hỏi.'));
+          onerror(err) {
+            const detail = typeof err?.error === 'string' ? err.error : typeof err?.message === 'string' ? err.message : '';
+            reject(new Error('Không tải được ảnh câu hỏi' + (detail ? ': ' + detail : '.')));
           },
           ontimeout() {
-            reject(new Error('Không tải được ảnh câu hỏi.'));
+            reject(new Error('Không tải được ảnh câu hỏi (quá thời gian chờ 15s).'));
           }
         });
-      } catch {
-        reject(new Error('Không tải được ảnh câu hỏi.'));
+      } catch (err) {
+        reject(new Error('Không tải được ảnh câu hỏi' + (err?.message ? ': ' + err.message : '.')));
       }
     });
   }
@@ -1974,7 +2186,7 @@
     const isSameOriginOrBlob = url.protocol === 'blob:' || url.origin === location.origin;
     if (isSameOriginOrBlob) {
       const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-      if (!response.ok) throw new Error('Không tải được ảnh câu hỏi.');
+      if (!response.ok) throw new Error('Không tải được ảnh câu hỏi (HTTP ' + response.status + ').');
       return response.blob();
     }
     try {
@@ -1984,38 +2196,175 @@
     return gmFetchImageBlob(url);
   }
 
+  async function waitForImageLoaded(image, timeoutMs = 10000) {
+    if (!image || !image.isConnected) return;
+    if (!image.complete) {
+      await new Promise(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          image.removeEventListener('load', done);
+          image.removeEventListener('error', done);
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        image.addEventListener('load', done, { once: true });
+        image.addEventListener('error', done, { once: true });
+      });
+    }
+    if (image.complete && image.naturalWidth > 0 && typeof image.decode === 'function') {
+      await image.decode().catch(() => {});
+    }
+  }
+
+  function sniffImageMime(bytes) {
+    if (!bytes || bytes.length < 4) return '';
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'image/png';
+    if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'image/jpeg';
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+    if (bytes[0] === 0x42 && bytes[1] === 0x4D) return 'image/bmp';
+    if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+      return 'image/webp';
+    }
+    if (bytes.length >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+      return 'image/avif';
+    }
+    return '';
+  }
+
+  function readBlobAsDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Không đọc được dữ liệu ảnh.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function blobToImagePayload(rawBlob) {
+    if (!(rawBlob instanceof Blob) || rawBlob.size === 0) {
+      throw new Error('Dữ liệu ảnh trống.');
+    }
+    if (!Number.isFinite(rawBlob.size) || rawBlob.size > MAX_IMAGE_BYTES) {
+      throw new Error('Ảnh câu hỏi quá lớn (tối đa 15 MB).');
+    }
+    let blob = rawBlob;
+    let mime = (blob.type || '').split(';')[0].trim().toLowerCase();
+    if (mime === 'image/jpg') mime = 'image/jpeg';
+    if (!mime || mime === 'application/octet-stream') {
+      try {
+        const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+        mime = sniffImageMime(header) || mime;
+      } catch {}
+    }
+    if (mime === 'image/avif' || mime === 'image/bmp' || !/^image\/(webp|jpeg|png|gif)$/i.test(mime)) {
+      const converted = await blobToPngBlob(blob);
+      if (converted && converted !== blob && /^image\/png$/i.test(converted.type || '')) {
+        blob = converted;
+        mime = 'image/png';
+      }
+    }
+    if (!/^image\/(webp|jpeg|png|gif)$/i.test(mime)) {
+      throw new Error('Ảnh có định dạng không được hỗ trợ (' + (mime || 'unknown') + ').');
+    }
+    if (!Number.isFinite(blob.size) || blob.size > MAX_IMAGE_BYTES) {
+      throw new Error('Ảnh câu hỏi quá lớn (tối đa 15 MB).');
+    }
+    const dataUrl = await readBlobAsDataUrl(blob);
+    const commaIndex = typeof dataUrl === 'string' ? dataUrl.indexOf(',') : -1;
+    if (commaIndex === -1) throw new Error('Không đọc được dữ liệu ảnh.');
+    return {
+      dataUrl,
+      mimeType: mime,
+      base64: dataUrl.slice(commaIndex + 1),
+      blob
+    };
+  }
+
+  async function extractImageFromCanvas(image) {
+    if (!image || !image.complete || !(image.naturalWidth > 0 && image.naturalHeight > 0)) {
+      throw new Error('Ảnh chưa được giải mã trên DOM.');
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const ctx2d = canvas.getContext('2d');
+    if (!ctx2d) throw new Error('Không khởi tạo được canvas 2D.');
+    ctx2d.drawImage(image, 0, 0);
+    let dataUrl;
+    try {
+      dataUrl = canvas.toDataURL('image/png');
+    } catch (err) {
+      logBridge('warn', 'image-canvas-tainted', { src: getImageSrc(image), error: err?.message || String(err) });
+      throw new Error('Canvas tainted by cross-origin image without CORS.');
+    }
+    const commaIndex = dataUrl.indexOf(',');
+    if (commaIndex === -1) throw new Error('Không xuất được dữ liệu ảnh từ canvas.');
+    const pngBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    const blob = pngBlob || new Blob([], { type: 'image/png' });
+    if (blob.size > MAX_IMAGE_BYTES) {
+      throw new Error('Ảnh câu hỏi quá lớn (tối đa 15 MB).');
+    }
+    return {
+      dataUrl,
+      mimeType: 'image/png',
+      base64: dataUrl.slice(commaIndex + 1),
+      blob
+    };
+  }
+
   async function prepareImagePayload(image) {
-    if (!image?.src) throw new Error('Ảnh chưa tải xong. Hãy thử lại.');
+    const src = getImageSrc(image);
+    if (!src) throw new Error('Ảnh chưa tải xong. Hãy thử lại.');
     let url;
     try {
-      url = new URL(image.src, location.href);
+      url = new URL(src, location.href);
     } catch {
       throw new Error('Không đọc được ảnh câu hỏi từ thread.');
     }
     if (!isAllowedImageUrl(url)) {
       throw new Error('Không đọc được ảnh câu hỏi từ thread.');
     }
-    const blob = await fetchImageBlob(url);
-    if (!/^image\/(webp|jpeg|png|gif)$/i.test(blob.type || '')) {
-      throw new Error('Ảnh có định dạng không được hỗ trợ.');
+    if (url.protocol === 'data:') {
+      const commaIndex = src.indexOf(',');
+      const header = commaIndex === -1 ? '' : src.slice(5, commaIndex).toLowerCase();
+      const mimeType = header.split(';')[0];
+      if (commaIndex === -1 || !/^image\/(webp|jpeg|png|gif)$/i.test(mimeType) || !header.includes(';base64')) {
+        await waitForImageLoaded(image, 5000);
+        if (image.naturalWidth > 0) return extractImageFromCanvas(image);
+        throw new Error('Ảnh data URL không hợp lệ.');
+      }
+      const base64 = src.slice(commaIndex + 1);
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: mimeType });
+      if (blob.size > MAX_IMAGE_BYTES) throw new Error('Ảnh câu hỏi quá lớn (tối đa 15 MB).');
+      return { dataUrl: src, mimeType, base64, blob };
     }
-    if (!Number.isFinite(blob.size) || blob.size > MAX_IMAGE_BYTES) {
-      throw new Error('Ảnh câu hỏi quá lớn (tối đa 15 MB).');
+    try {
+      const blob = await fetchImageBlob(url);
+      return await blobToImagePayload(blob);
+    } catch (fetchErr) {
+      if (url.protocol === 'blob:') {
+        await waitForImageLoaded(image, 5000);
+      }
+      if (image.complete && image.naturalWidth > 0) {
+        logBridge('warn', 'image-fetch-fallback-canvas', {
+          protocol: url.protocol,
+          error: fetchErr?.message || String(fetchErr)
+        });
+        try {
+          return await extractImageFromCanvas(image);
+        } catch (canvasErr) {
+          throw new Error((fetchErr?.message || 'Không tải được ảnh.') + ' (Canvas fallback: ' + (canvasErr?.message || 'failed') + ')');
+        }
+      }
+      throw fetchErr;
     }
-    const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error('Không đọc được dữ liệu ảnh.'));
-      reader.readAsDataURL(blob);
-    });
-    const commaIndex = typeof dataUrl === 'string' ? dataUrl.indexOf(',') : -1;
-    if (commaIndex === -1) throw new Error('Không đọc được dữ liệu ảnh.');
-    return {
-      dataUrl,
-      mimeType: blob.type.toLowerCase(),
-      base64: dataUrl.slice(commaIndex + 1),
-      blob
-    };
   }
 
   function buildGoogleAIPrompt(selected) {
@@ -2759,19 +3108,68 @@
     error: 'Error'
   });
 
+  const OPTION_PREFIX_RE = /^(?:[○●◎□☐☑•\-*]\s*|\(\s*\)\s*|\[\s*\]\s*|o\s+)?(?:\(?([A-H])(?:\)|[.:])(?:\s+|$)|([A-H])\s+(?=\S))/i;
+  const BULLET_OPTION_RE = /^(?:[○●◎□☐☑]|\(\s*\)|\[\s*\])\s+\S/;
+
+  function splitOcrQuestionAndOptions(rawText) {
+    const cleaned = cleanOcrText(rawText);
+    if (!cleaned) return { questionText: '', optionsText: '' };
+    const lines = cleaned.split('\n').map(l => l.trimEnd());
+    let optionStart = -1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const m = line.match(OPTION_PREFIX_RE);
+      if (!m) continue;
+      const letter = (m[1] || m[2] || '').toUpperCase();
+      if (letter !== 'A') continue;
+      const hasSubsequentOption = /\bB[.):]\s+\S/.test(line)
+        || lines.slice(i + 1).some(next => {
+          const nm = next.trim().match(OPTION_PREFIX_RE);
+          const nl = (nm?.[1] || nm?.[2] || '').toUpperCase();
+          return nl >= 'B' && nl <= 'H';
+        });
+      if (hasSubsequentOption) {
+        optionStart = i;
+        break;
+      }
+    }
+
+    if (optionStart === -1) {
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (BULLET_OPTION_RE.test(lines[i].trim()) && BULLET_OPTION_RE.test(lines[i + 1].trim())) {
+          optionStart = i;
+          break;
+        }
+      }
+    }
+
+    if (optionStart === -1) {
+      return { questionText: cleaned, optionsText: '' };
+    }
+    const questionText = lines.slice(0, optionStart).join('\n').trim();
+    const optionsText = lines.slice(optionStart).join('\n').trim();
+    if (!questionText) return { questionText: cleaned, optionsText: '' };
+    return { questionText, optionsText };
+  }
+
   function buildAIContextBridgeText(q, submission) {
     const questionLabel = formatBridgeQuestionLabel(q);
     const statusKey = submission?.ocrBusy ? 'loading' : (submission?.ocrStatus || 'idle');
     const statusLabel = AI_BRIDGE_STATUS_LABELS[statusKey] || 'Idle';
     let bodyText = '';
     if (statusKey === 'ready' && submission?.ocrText) {
-      bodyText = submission.ocrText;
+      const { questionText, optionsText } = splitOcrQuestionAndOptions(submission.ocrText);
+      const sections = ['Question text:\n' + questionText];
+      if (optionsText) sections.push('Options:\n' + optionsText);
+      bodyText = sections.join('\n\n') + '\n';
     } else if (statusKey === 'loading') {
       bodyText = 'Running OCR on current question image...';
     } else if (statusKey === 'empty') {
       bodyText = 'OCR completed, but no readable text was detected.';
     } else if (statusKey === 'error') {
-      bodyText = submission?.ocrError || 'OCR failed. Click "OCR câu này" to retry.';
+      bodyText = submission?.ocrError || 'OCR failed due to an unknown error. Click "OCR câu này" to retry.';
     } else {
       bodyText = 'OCR has not run for this question yet. Click "OCR câu này" or enable "Tự động OCR".';
     }
@@ -3647,17 +4045,28 @@
 
     function hydrateOcrFromCache(target, submission) {
       if (!target || !submission) return false;
+      const src = getImageSrc(target.image);
       const cached = getCachedOcrText(target.image);
       if (cached === null) return false;
       submission.ocrText = cached;
       submission.ocrError = '';
+      submission.ocrImageSrc = src;
       submission.ocrStatus = cached ? 'ready' : 'empty';
       return true;
     }
 
-    async function runBridgeOcr(target, submission) {
-      if (!target || !submission || submission.ocrBusy) return;
-      if (hydrateOcrFromCache(target, submission)) {
+    async function runBridgeOcr(target, submission, opts = {}) {
+      if (!target || !submission) return;
+      const liveTarget = currentQuestion(ctx);
+      const liveImage = target.image?.isConnected
+        ? target.image
+        : (liveTarget?.key === target.key ? liveTarget.image : target.image);
+      const currentSrc = getImageSrc(liveImage);
+      if (submission.ocrBusy && submission.ocrImageSrc === currentSrc) {
+        logBridge('info', 'ocr-skip-busy', { question: formatBridgeQuestionLabel(target) });
+        return;
+      }
+      if (!opts.force && hydrateOcrFromCache({ ...target, image: liveImage }, submission)) {
         if (state === submission && question?.key === target.key) render();
         return;
       }
@@ -3665,17 +4074,36 @@
       submission.ocrBusy = true;
       submission.ocrError = '';
       submission.ocrStatus = 'loading';
+      submission.ocrImageSrc = currentSrc;
+      logBridge('info', 'bridge-ocr-start', {
+        question: formatBridgeQuestionLabel(target),
+        trigger: opts.trigger || 'auto',
+        hasSrc: Boolean(currentSrc)
+      });
       if (state === submission && question?.key === target.key) render();
       try {
-        const text = await recognizeImageText(target.image);
-        if (submission.ocrRunId !== runId) return;
+        const text = await recognizeImageText(liveImage, { force: Boolean(opts.force) });
+        if (submission.ocrRunId !== runId || question?.key !== target.key) {
+          logBridge('info', 'ocr-stale-discarded', { question: formatBridgeQuestionLabel(target), runId });
+          return;
+        }
         submission.ocrText = text;
         submission.ocrError = '';
+        submission.ocrImageSrc = getImageSrc(liveImage) || currentSrc;
         submission.ocrStatus = text ? 'ready' : 'empty';
+        logBridge('info', 'bridge-ocr-done', {
+          question: formatBridgeQuestionLabel(target),
+          status: submission.ocrStatus,
+          chars: text.length
+        });
       } catch (error) {
         if (submission.ocrRunId !== runId) return;
         submission.ocrStatus = 'error';
-        submission.ocrError = error?.message || 'Không OCR được ảnh.';
+        submission.ocrError = error?.message || 'OCR failed with an unknown error.';
+        logBridge('error', 'bridge-ocr-error', {
+          question: formatBridgeQuestionLabel(target),
+          error: submission.ocrError
+        });
       } finally {
         if (submission.ocrRunId === runId) submission.ocrBusy = false;
         if (ctx.sidebar.isConnected && state === submission && question?.key === target.key) render();
@@ -3683,15 +4111,18 @@
     }
 
     ocrRunBtn.onclick = () => {
-      if (!question || !state || state.ocrBusy) return;
-      runBridgeOcr(question, state);
+      if (!question || !state) return;
+      const liveTarget = currentQuestion(ctx);
+      if (liveTarget?.key === question.key) question.image = liveTarget.image;
+      runBridgeOcr(question, state, { trigger: 'manual', force: state.ocrStatus === 'error' });
     };
 
     ocrAutoBtn.onclick = () => {
       setAIBridgeAutoOcr(!aiBridgeAutoOcr);
+      logBridge('info', 'auto-ocr-toggled', { enabled: aiBridgeAutoOcr });
       render();
       if (aiBridgeAutoOcr && question && state && !state.ocrBusy && state.ocrStatus !== 'ready' && state.ocrStatus !== 'empty' && !isPollLoading(ctx.sidebar)) {
-        runBridgeOcr(question, state);
+        runBridgeOcr(question, state, { trigger: 'auto-toggle' });
       }
     };
 
@@ -3702,38 +4133,52 @@
       submission.typeError = false;
       submission.message = 'Đang phân loại câu hỏi…';
       render();
+      let classifyOcrRunId = 0;
       try {
         const ready = await waitForQuestionReady(ctx, target);
         if (!ready) throw new Error('Bình luận chưa tải xong. Bấm Thử lại phân loại.');
         const { poll, fuoAi, humanVotes } = captureBaseline(submission, true);
         submission.type = await classifyQuestion(poll, humanVotes, fuoAi, target.image, {
           onStart() {
+            classifyOcrRunId = ++submission.ocrRunId;
             submission.ocrBusy = true;
             submission.ocrError = '';
             submission.ocrStatus = 'loading';
+            submission.ocrImageSrc = getImageSrc(target.image);
+            logBridge('info', 'bridge-ocr-start', {
+              question: formatBridgeQuestionLabel(target),
+              trigger: 'classify-fallback',
+              hasSrc: Boolean(submission.ocrImageSrc)
+            });
             if (state === submission && question?.key === target.key) render();
           },
           onSuccess(text) {
+            if (classifyOcrRunId && submission.ocrRunId !== classifyOcrRunId) return;
             submission.ocrBusy = false;
             submission.ocrError = '';
             submission.ocrText = text;
+            submission.ocrImageSrc = getImageSrc(target.image);
             submission.ocrStatus = text ? 'ready' : 'empty';
             if (state === submission && question?.key === target.key) render();
           },
           onError(error) {
+            if (classifyOcrRunId && submission.ocrRunId !== classifyOcrRunId) return;
             submission.ocrBusy = false;
             submission.ocrStatus = 'error';
-            submission.ocrError = error?.message || 'Không OCR được ảnh.';
+            submission.ocrError = error?.message || 'OCR failed with an unknown error.';
             if (state === submission && question?.key === target.key) render();
           }
         });
         submission.message = '';
         if (aiBridgeAutoOcr && question?.key === target.key && !submission.ocrBusy && submission.ocrStatus !== 'ready' && submission.ocrStatus !== 'empty') {
-          runBridgeOcr(target, submission);
+          runBridgeOcr(target, submission, { trigger: 'auto' });
         }
       } catch (error) {
         submission.typeError = true;
         submission.message = error.message || 'Không phân loại được câu hỏi.';
+        if (aiBridgeAutoOcr && question?.key === target.key && !submission.ocrBusy && submission.ocrStatus === 'idle' && getImageSrc(target.image)) {
+          runBridgeOcr(target, submission, { trigger: 'auto-after-classify-error' });
+        }
       } finally {
         submission.busy = false;
         if (state === submission) render();
@@ -3888,11 +4333,43 @@
       if (next?.exam) activeExamInfo = next.exam;
       if (next) discoverQuestions(ctx, next);
       if (question?.key === next?.key) {
+        if (question && next) {
+          question.image = next.image;
+          question.index = next.index;
+          question.total = next.total;
+          const nextSrc = getImageSrc(next.image);
+          if (state && nextSrc && state.ocrImageSrc && state.ocrImageSrc !== nextSrc) {
+            logBridge('info', 'image-src-changed', { question: formatBridgeQuestionLabel(question) });
+            state.ocrRunId++;
+            state.ocrBusy = false;
+            state.ocrStatus = 'idle';
+            state.ocrText = '';
+            state.ocrError = '';
+            state.ocrImageSrc = '';
+            if (!hydrateOcrFromCache(question, state) && aiBridgeAutoOcr && !isPollLoading(ctx.sidebar)) {
+              runBridgeOcr(question, state, { trigger: 'auto-src-change' });
+            }
+          } else if (state && nextSrc && state.ocrStatus === 'idle' && !state.ocrBusy && !state.busy && aiBridgeAutoOcr && !isPollLoading(ctx.sidebar)) {
+            runBridgeOcr(question, state, { trigger: 'auto' });
+          }
+        }
         refreshAsyncBaseline();
         render();
         return;
       }
+      if (state && state.ocrBusy) {
+        state.ocrRunId++;
+        state.ocrBusy = false;
+        if (state.ocrStatus === 'loading') state.ocrStatus = 'idle';
+      }
       question = next;
+      if (question) {
+        logBridge('info', 'question-switch', {
+          question: formatBridgeQuestionLabel(question),
+          key: question.key,
+          hasSrc: Boolean(getImageSrc(question.image))
+        });
+      }
       if (question && !attempts.has(question.key)) {
         attempts.set(question.key, {
           selected: '',
@@ -3918,6 +4395,7 @@
           ocrStatus: 'idle',
           ocrText: '',
           ocrError: '',
+          ocrImageSrc: '',
           ocrRunId: 0
         });
       }
@@ -3926,7 +4404,7 @@
       render();
       if (state && !state.type && !state.busy) prepare(question, state);
       else if (question && state && aiBridgeAutoOcr && !state.ocrBusy && state.ocrStatus !== 'ready' && state.ocrStatus !== 'empty' && !isPollLoading(ctx.sidebar)) {
-        runBridgeOcr(question, state);
+        runBridgeOcr(question, state, { trigger: 'auto' });
       }
     };
   }

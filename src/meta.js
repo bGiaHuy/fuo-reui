@@ -21,6 +21,8 @@
 // @require      https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js
 // @resource     katexCSS https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css
 // @connect      cdn.fuoverflow.com
+// @connect      cdn.jsdelivr.net
+// @connect      tessdata.projectnaptha.com
 // @connect      api.deepseek.com
 // @connect      api.openai.com
 // @connect      api.anthropic.com

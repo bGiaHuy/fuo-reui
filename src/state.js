@@ -99,7 +99,7 @@
   const persistedOcrCache = sanitizeOcrCache(GM_getValue('fuoOcrTypeCache', {}));
   let ocrCacheDirty = false;
   function rememberOcrType(cacheKey, value) {
-    if (!cacheKey || (value !== 'single' && value !== 'multiple')) return;
+    if (!cacheKey || cacheKey.startsWith('blob:') || cacheKey.startsWith('data:') || (value !== 'single' && value !== 'multiple')) return;
     if (persistedOcrCache[cacheKey] === value) return;
     const keys = Object.keys(persistedOcrCache);
     if (keys.length >= MAX_OCR_CACHE) delete persistedOcrCache[keys[0]];
@@ -124,8 +124,13 @@
   }
 
   function stableImageURL(value) {
-    try { const url = new URL(value, location.href); return url.origin + url.pathname; }
-    catch { return ''; }
+    try {
+      const url = new URL(value, location.href);
+      if (url.protocol === 'blob:' || url.protocol === 'data:') return url.href;
+      return url.origin + url.pathname;
+    } catch {
+      return '';
+    }
   }
 
   function discoverQuestions(ctx, target) {

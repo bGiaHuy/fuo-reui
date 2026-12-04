@@ -25,19 +25,68 @@
     error: 'Error'
   });
 
+  const OPTION_PREFIX_RE = /^(?:[○●◎□☐☑•\-*]\s*|\(\s*\)\s*|\[\s*\]\s*|o\s+)?(?:\(?([A-H])(?:\)|[.:])(?:\s+|$)|([A-H])\s+(?=\S))/i;
+  const BULLET_OPTION_RE = /^(?:[○●◎□☐☑]|\(\s*\)|\[\s*\])\s+\S/;
+
+  function splitOcrQuestionAndOptions(rawText) {
+    const cleaned = cleanOcrText(rawText);
+    if (!cleaned) return { questionText: '', optionsText: '' };
+    const lines = cleaned.split('\n').map(l => l.trimEnd());
+    let optionStart = -1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const m = line.match(OPTION_PREFIX_RE);
+      if (!m) continue;
+      const letter = (m[1] || m[2] || '').toUpperCase();
+      if (letter !== 'A') continue;
+      const hasSubsequentOption = /\bB[.):]\s+\S/.test(line)
+        || lines.slice(i + 1).some(next => {
+          const nm = next.trim().match(OPTION_PREFIX_RE);
+          const nl = (nm?.[1] || nm?.[2] || '').toUpperCase();
+          return nl >= 'B' && nl <= 'H';
+        });
+      if (hasSubsequentOption) {
+        optionStart = i;
+        break;
+      }
+    }
+
+    if (optionStart === -1) {
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (BULLET_OPTION_RE.test(lines[i].trim()) && BULLET_OPTION_RE.test(lines[i + 1].trim())) {
+          optionStart = i;
+          break;
+        }
+      }
+    }
+
+    if (optionStart === -1) {
+      return { questionText: cleaned, optionsText: '' };
+    }
+    const questionText = lines.slice(0, optionStart).join('\n').trim();
+    const optionsText = lines.slice(optionStart).join('\n').trim();
+    if (!questionText) return { questionText: cleaned, optionsText: '' };
+    return { questionText, optionsText };
+  }
+
   function buildAIContextBridgeText(q, submission) {
     const questionLabel = formatBridgeQuestionLabel(q);
     const statusKey = submission?.ocrBusy ? 'loading' : (submission?.ocrStatus || 'idle');
     const statusLabel = AI_BRIDGE_STATUS_LABELS[statusKey] || 'Idle';
     let bodyText = '';
     if (statusKey === 'ready' && submission?.ocrText) {
-      bodyText = submission.ocrText;
+      const { questionText, optionsText } = splitOcrQuestionAndOptions(submission.ocrText);
+      const sections = ['Question text:\n' + questionText];
+      if (optionsText) sections.push('Options:\n' + optionsText);
+      bodyText = sections.join('\n\n') + '\n';
     } else if (statusKey === 'loading') {
       bodyText = 'Running OCR on current question image...';
     } else if (statusKey === 'empty') {
       bodyText = 'OCR completed, but no readable text was detected.';
     } else if (statusKey === 'error') {
-      bodyText = submission?.ocrError || 'OCR failed. Click "OCR câu này" to retry.';
+      bodyText = submission?.ocrError || 'OCR failed due to an unknown error. Click "OCR câu này" to retry.';
     } else {
       bodyText = 'OCR has not run for this question yet. Click "OCR câu này" or enable "Tự động OCR".';
     }
@@ -913,17 +962,28 @@
 
     function hydrateOcrFromCache(target, submission) {
       if (!target || !submission) return false;
+      const src = getImageSrc(target.image);
       const cached = getCachedOcrText(target.image);
       if (cached === null) return false;
       submission.ocrText = cached;
       submission.ocrError = '';
+      submission.ocrImageSrc = src;
       submission.ocrStatus = cached ? 'ready' : 'empty';
       return true;
     }
 
-    async function runBridgeOcr(target, submission) {
-      if (!target || !submission || submission.ocrBusy) return;
-      if (hydrateOcrFromCache(target, submission)) {
+    async function runBridgeOcr(target, submission, opts = {}) {
+      if (!target || !submission) return;
+      const liveTarget = currentQuestion(ctx);
+      const liveImage = target.image?.isConnected
+        ? target.image
+        : (liveTarget?.key === target.key ? liveTarget.image : target.image);
+      const currentSrc = getImageSrc(liveImage);
+      if (submission.ocrBusy && submission.ocrImageSrc === currentSrc) {
+        logBridge('info', 'ocr-skip-busy', { question: formatBridgeQuestionLabel(target) });
+        return;
+      }
+      if (!opts.force && hydrateOcrFromCache({ ...target, image: liveImage }, submission)) {
         if (state === submission && question?.key === target.key) render();
         return;
       }
@@ -931,17 +991,36 @@
       submission.ocrBusy = true;
       submission.ocrError = '';
       submission.ocrStatus = 'loading';
+      submission.ocrImageSrc = currentSrc;
+      logBridge('info', 'bridge-ocr-start', {
+        question: formatBridgeQuestionLabel(target),
+        trigger: opts.trigger || 'auto',
+        hasSrc: Boolean(currentSrc)
+      });
       if (state === submission && question?.key === target.key) render();
       try {
-        const text = await recognizeImageText(target.image);
-        if (submission.ocrRunId !== runId) return;
+        const text = await recognizeImageText(liveImage, { force: Boolean(opts.force) });
+        if (submission.ocrRunId !== runId || question?.key !== target.key) {
+          logBridge('info', 'ocr-stale-discarded', { question: formatBridgeQuestionLabel(target), runId });
+          return;
+        }
         submission.ocrText = text;
         submission.ocrError = '';
+        submission.ocrImageSrc = getImageSrc(liveImage) || currentSrc;
         submission.ocrStatus = text ? 'ready' : 'empty';
+        logBridge('info', 'bridge-ocr-done', {
+          question: formatBridgeQuestionLabel(target),
+          status: submission.ocrStatus,
+          chars: text.length
+        });
       } catch (error) {
         if (submission.ocrRunId !== runId) return;
         submission.ocrStatus = 'error';
-        submission.ocrError = error?.message || 'Không OCR được ảnh.';
+        submission.ocrError = error?.message || 'OCR failed with an unknown error.';
+        logBridge('error', 'bridge-ocr-error', {
+          question: formatBridgeQuestionLabel(target),
+          error: submission.ocrError
+        });
       } finally {
         if (submission.ocrRunId === runId) submission.ocrBusy = false;
         if (ctx.sidebar.isConnected && state === submission && question?.key === target.key) render();
@@ -949,15 +1028,18 @@
     }
 
     ocrRunBtn.onclick = () => {
-      if (!question || !state || state.ocrBusy) return;
-      runBridgeOcr(question, state);
+      if (!question || !state) return;
+      const liveTarget = currentQuestion(ctx);
+      if (liveTarget?.key === question.key) question.image = liveTarget.image;
+      runBridgeOcr(question, state, { trigger: 'manual', force: state.ocrStatus === 'error' });
     };
 
     ocrAutoBtn.onclick = () => {
       setAIBridgeAutoOcr(!aiBridgeAutoOcr);
+      logBridge('info', 'auto-ocr-toggled', { enabled: aiBridgeAutoOcr });
       render();
       if (aiBridgeAutoOcr && question && state && !state.ocrBusy && state.ocrStatus !== 'ready' && state.ocrStatus !== 'empty' && !isPollLoading(ctx.sidebar)) {
-        runBridgeOcr(question, state);
+        runBridgeOcr(question, state, { trigger: 'auto-toggle' });
       }
     };
 
@@ -968,38 +1050,52 @@
       submission.typeError = false;
       submission.message = 'Đang phân loại câu hỏi…';
       render();
+      let classifyOcrRunId = 0;
       try {
         const ready = await waitForQuestionReady(ctx, target);
         if (!ready) throw new Error('Bình luận chưa tải xong. Bấm Thử lại phân loại.');
         const { poll, fuoAi, humanVotes } = captureBaseline(submission, true);
         submission.type = await classifyQuestion(poll, humanVotes, fuoAi, target.image, {
           onStart() {
+            classifyOcrRunId = ++submission.ocrRunId;
             submission.ocrBusy = true;
             submission.ocrError = '';
             submission.ocrStatus = 'loading';
+            submission.ocrImageSrc = getImageSrc(target.image);
+            logBridge('info', 'bridge-ocr-start', {
+              question: formatBridgeQuestionLabel(target),
+              trigger: 'classify-fallback',
+              hasSrc: Boolean(submission.ocrImageSrc)
+            });
             if (state === submission && question?.key === target.key) render();
           },
           onSuccess(text) {
+            if (classifyOcrRunId && submission.ocrRunId !== classifyOcrRunId) return;
             submission.ocrBusy = false;
             submission.ocrError = '';
             submission.ocrText = text;
+            submission.ocrImageSrc = getImageSrc(target.image);
             submission.ocrStatus = text ? 'ready' : 'empty';
             if (state === submission && question?.key === target.key) render();
           },
           onError(error) {
+            if (classifyOcrRunId && submission.ocrRunId !== classifyOcrRunId) return;
             submission.ocrBusy = false;
             submission.ocrStatus = 'error';
-            submission.ocrError = error?.message || 'Không OCR được ảnh.';
+            submission.ocrError = error?.message || 'OCR failed with an unknown error.';
             if (state === submission && question?.key === target.key) render();
           }
         });
         submission.message = '';
         if (aiBridgeAutoOcr && question?.key === target.key && !submission.ocrBusy && submission.ocrStatus !== 'ready' && submission.ocrStatus !== 'empty') {
-          runBridgeOcr(target, submission);
+          runBridgeOcr(target, submission, { trigger: 'auto' });
         }
       } catch (error) {
         submission.typeError = true;
         submission.message = error.message || 'Không phân loại được câu hỏi.';
+        if (aiBridgeAutoOcr && question?.key === target.key && !submission.ocrBusy && submission.ocrStatus === 'idle' && getImageSrc(target.image)) {
+          runBridgeOcr(target, submission, { trigger: 'auto-after-classify-error' });
+        }
       } finally {
         submission.busy = false;
         if (state === submission) render();
@@ -1154,11 +1250,43 @@
       if (next?.exam) activeExamInfo = next.exam;
       if (next) discoverQuestions(ctx, next);
       if (question?.key === next?.key) {
+        if (question && next) {
+          question.image = next.image;
+          question.index = next.index;
+          question.total = next.total;
+          const nextSrc = getImageSrc(next.image);
+          if (state && nextSrc && state.ocrImageSrc && state.ocrImageSrc !== nextSrc) {
+            logBridge('info', 'image-src-changed', { question: formatBridgeQuestionLabel(question) });
+            state.ocrRunId++;
+            state.ocrBusy = false;
+            state.ocrStatus = 'idle';
+            state.ocrText = '';
+            state.ocrError = '';
+            state.ocrImageSrc = '';
+            if (!hydrateOcrFromCache(question, state) && aiBridgeAutoOcr && !isPollLoading(ctx.sidebar)) {
+              runBridgeOcr(question, state, { trigger: 'auto-src-change' });
+            }
+          } else if (state && nextSrc && state.ocrStatus === 'idle' && !state.ocrBusy && !state.busy && aiBridgeAutoOcr && !isPollLoading(ctx.sidebar)) {
+            runBridgeOcr(question, state, { trigger: 'auto' });
+          }
+        }
         refreshAsyncBaseline();
         render();
         return;
       }
+      if (state && state.ocrBusy) {
+        state.ocrRunId++;
+        state.ocrBusy = false;
+        if (state.ocrStatus === 'loading') state.ocrStatus = 'idle';
+      }
       question = next;
+      if (question) {
+        logBridge('info', 'question-switch', {
+          question: formatBridgeQuestionLabel(question),
+          key: question.key,
+          hasSrc: Boolean(getImageSrc(question.image))
+        });
+      }
       if (question && !attempts.has(question.key)) {
         attempts.set(question.key, {
           selected: '',
@@ -1184,6 +1312,7 @@
           ocrStatus: 'idle',
           ocrText: '',
           ocrError: '',
+          ocrImageSrc: '',
           ocrRunId: 0
         });
       }
@@ -1192,7 +1321,7 @@
       render();
       if (state && !state.type && !state.busy) prepare(question, state);
       else if (question && state && aiBridgeAutoOcr && !state.ocrBusy && state.ocrStatus !== 'ready' && state.ocrStatus !== 'empty' && !isPollLoading(ctx.sidebar)) {
-        runBridgeOcr(question, state);
+        runBridgeOcr(question, state, { trigger: 'auto' });
       }
     };
   }

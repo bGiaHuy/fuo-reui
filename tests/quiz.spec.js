@@ -938,7 +938,7 @@ test('AI context bridge reuses fallback OCR output in visible main DOM without d
   await expect(pre).toContainText('Source: FUOverflow');
   await expect(pre).toContainText('Question: 1/2');
   await expect(pre).toContainText('OCR Status: Ready');
-  await expect(pre).toContainText(rawOcr);
+  await expect(pre).toContainText('Question text:\nQuestion 1: What is SQL?\n\nOptions:\nA. Structured Query Language\nB. Simple Query Language');
   await expect(pre).toContainText('[/AI_CONTEXT_BRIDGE]');
   expect(await page.evaluate(() => ocrCalls)).toBe(1);
 
@@ -1032,4 +1032,161 @@ test('AI context bridge syncs on navigation, handles async OCR, prevents stale r
   await bridge.getByRole('button', { name: 'Tự động OCR: Bật' }).click();
   await expect(bridge.getByRole('button', { name: 'Tự động OCR: Tắt' })).toHaveAttribute('aria-pressed', 'false');
   expect(await page.evaluate(() => gmStore.fuoAiBridgeAutoOcr)).toBe(false);
+});
+
+test('CSP-safe OCR worker bundles core, worker, and lang blobs via GM_xmlhttpRequest when createScheduler exists', async ({ page }) => {
+  await page.route('https://fuoverflow.com/**', route => route.fulfill({ contentType: 'text/html', body: '<html><body></body></html>' }));
+  await page.goto('https://fuoverflow.com/threads/csp-ocr-test.1/');
+  await page.evaluate(() => {
+    window.gmStore = { fuoAiBridgeAutoOcr: true };
+    window.fetchedOcrUrls = [];
+    window.workerOptions = null;
+    window.GM_addStyle = css => { const s = document.createElement('style'); s.textContent = css; document.head.append(s); };
+    window.GM_getResourceText = () => '';
+    window.GM_getValue = (k, v) => Object.hasOwn(gmStore, k) ? gmStore[k] : v;
+    window.GM_setValue = (k, v) => { gmStore[k] = v; };
+    window.GM_registerMenuCommand = () => {};
+    window.GM_xmlhttpRequest = args => {
+      window.fetchedOcrUrls.push(args.url);
+      if (args.responseType === 'blob') {
+        setTimeout(() => args.onload({ status: 200, response: new Blob(['traineddata'], { type: 'application/gzip' }) }), 0);
+      } else {
+        setTimeout(() => args.onload({ status: 200, responseText: '/* asset:' + args.url + ' */' }), 0);
+      }
+    };
+    window.Tesseract = {
+      createScheduler: () => ({}),
+      createWorker: async (langs, oem, opts) => {
+        window.workerOptions = { langs, oem, opts };
+        const res = await fetch(opts.workerPath);
+        window.workerBundleScript = await res.text();
+        return {
+          recognize: async () => ({ data: { text: 'Question 49?\nA. Yes\nB. No' } }),
+          terminate: async () => {}
+        };
+      }
+    };
+    const dlg = document.createElement('dialog');
+    dlg.open = true;
+    dlg.innerHTML =
+      '<div>' +
+        '<div><p aria-live="polite">49 / 60</p><a aria-label="Mở trang ảnh" href="/media/q49-webp.99/">Mở trang ảnh</a></div>' +
+        '<img data-lightbox-img="" src="data:image/png;base64,iVBORw0KGgo=">' +
+        '<aside aria-label="Thảo luận về ảnh">' +
+          '<section aria-label="Bình chọn đáp án"><header><div><h2>Bình chọn đáp án</h2><p>0 người đã chọn</p></div></header><div role="group" aria-label="Các phương án"></div></section>' +
+        '</aside>' +
+      '</div>';
+    document.body.append(dlg);
+  });
+  await page.addScriptTag({ content: script });
+  const pre = page.locator('.fuo-ai-bridge-text');
+  await expect(pre).toContainText('Question: 49/60');
+  await expect(pre).toContainText('OCR Status: Ready');
+  await expect(pre).toContainText('Question text:\nQuestion 49?\n\nOptions:\nA. Yes\nB. No');
+  const info = await page.evaluate(() => ({
+    urls: window.fetchedOcrUrls,
+    opts: window.workerOptions,
+    bundle: window.workerBundleScript
+  }));
+  expect(info.opts.langs).toBe('eng+vie');
+  expect(info.opts.opts.workerBlobURL).toBe(false);
+  expect(info.opts.opts.workerPath).toMatch(/^blob:https:\/\/fuoverflow\.com\//);
+  expect(info.urls.some(u => u.includes('worker.min.js'))).toBe(true);
+  expect(info.urls.some(u => u.includes('tesseract-core'))).toBe(true);
+  expect(info.urls.some(u => u.includes('eng.traineddata.gz'))).toBe(true);
+  expect(info.urls.some(u => u.includes('vie.traineddata.gz'))).toBe(true);
+  expect(info.bundle).toContain('eng.traineddata.gz');
+  expect(info.bundle).toContain('vie.traineddata.gz');
+});
+
+test('revoked blob: image falls back to offscreen canvas and is not persisted to fuoOcrTypeCache', async ({ page }) => {
+  const p = await fixture(page, {
+    index: 49,
+    total: 60,
+    counts: { A: 0, B: 0, C: 0, D: 0 },
+    totalVoters: 0
+  }, { text: 'What is TCP?\nA. Transport protocol\nB. Routing protocol' });
+  await page.evaluate(async () => {
+    const c = document.createElement('canvas');
+    c.width = 40;
+    c.height = 20;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, 40, 20);
+    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    const blobUrl = URL.createObjectURL(blob);
+    setSlide({ index: 50, total: 60, pushState: true, imgSrc: blobUrl, counts: { A: 0, B: 0, C: 0, D: 0 }, totalVoters: 0 });
+    const img = document.querySelector('img[data-lightbox-img]');
+    await new Promise(r => { if (img.complete && img.naturalWidth > 0) r(); else img.onload = r; });
+    URL.revokeObjectURL(blobUrl);
+  });
+  const pre = p.locator('.fuo-ai-bridge-text');
+  await expect(pre).toContainText('Question: 50/60');
+  await expect(pre).toContainText('OCR Status: Ready');
+  await expect(pre).toContainText('Question text:\nWhat is TCP?\n\nOptions:\nA. Transport protocol\nB. Routing protocol');
+  await page.evaluate(() => dispatchEvent(new Event('pagehide')));
+  const cacheKeys = await page.evaluate(() => Object.keys(gmStore.fuoOcrTypeCache || {}));
+  expect(cacheKeys.some(k => k.startsWith('blob:'))).toBe(false);
+});
+
+test('manual OCR still works and formats Question/Options when classification fails', async ({ page }) => {
+  const p = await fixture(page, {
+    index: 49,
+    total: 60,
+    loading: true
+  }, {
+    store: { fuoAiBridgeAutoOcr: false },
+    text: 'Which layer handles IP routing?\nA. Network layer\nB. Data link layer'
+  });
+  await expect(p.getByRole('button', { name: 'Thử lại phân loại' })).toBeVisible({ timeout: 7000 });
+  await p.getByRole('button', { name: 'OCR câu này', exact: true }).click();
+  const pre = p.locator('.fuo-ai-bridge-text');
+  await expect(pre).toContainText('Question: 49/60');
+  await expect(pre).toContainText('OCR Status: Ready');
+  await expect(pre).toContainText('Question text:\nWhich layer handles IP routing?\n\nOptions:\nA. Network layer\nB. Data link layer');
+  expect(await pre.textContent()).not.toContain('Đáp án');
+});
+
+test('OCR failure surfaces actionable diagnostic error and logs with [AI_CONTEXT_BRIDGE] prefix', async ({ page }) => {
+  const logs = [];
+  page.on('console', msg => logs.push(msg.text()));
+  const p = await fixture(page, {
+    index: 49,
+    total: 60,
+    counts: { A: 0, B: 0, C: 0, D: 0 },
+    totalVoters: 0
+  }, { ocrError: true });
+  const pre = p.locator('.fuo-ai-bridge-text');
+  await expect(pre).toContainText('OCR Status: Error');
+  await expect(pre).toContainText('OCR failed during text recognition: OCR');
+  expect(await pre.textContent()).not.toContain('Bấm Thử lại phân loại');
+  expect(logs.some(line => line.includes('[AI_CONTEXT_BRIDGE]'))).toBe(true);
+});
+
+test('late img.src change re-runs OCR without duplicate requests for same source', async ({ page }) => {
+  const p = await fixture(page, {
+    index: 49,
+    total: 60,
+    counts: { A: 2, B: 0, C: 0, D: 0 },
+    totalVoters: 2,
+    imgSrc: 'https://fuoverflow.com/Q49-a.png'
+  }, {
+    ocrByUrl: {
+      'https://fuoverflow.com/Q49-a.png': { text: 'Initial image text\nA. One\nB. Two', delay: 20 },
+      'https://fuoverflow.com/Q49-b.png': { text: 'Updated image text\nA. Three\nB. Four', delay: 20 }
+    }
+  });
+  const pre = p.locator('.fuo-ai-bridge-text');
+  await expect(pre).toContainText('Initial image text');
+  expect(await page.evaluate(() => ocrCalls)).toBe(1);
+
+  await p.getByRole('button', { name: 'Đã OCR', exact: true }).click();
+  expect(await page.evaluate(() => ocrCalls)).toBe(1);
+
+  await page.evaluate(() => {
+    document.querySelector('img[data-lightbox-img]').src = 'https://fuoverflow.com/Q49-b.png';
+  });
+  await expect(pre).toContainText('Updated image text');
+  await expect(pre).not.toContainText('Initial image text');
+  expect(await page.evaluate(() => ocrCalls)).toBe(2);
 });

@@ -38,6 +38,20 @@
     }
   };
 
+  window.__fuoOpenGoogleAI = payload => new Promise((resolve, reject) => {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      reject(new Error('Extension runtime unavailable'));
+      return;
+    }
+    chrome.runtime.sendMessage({ type: 'FUO_OPEN_GOOGLE_AI', payload }, response => {
+      if (chrome.runtime.lastError || !response?.ok) {
+        reject(new Error(chrome.runtime.lastError?.message || response?.error || 'Không mở được Google AI Mode.'));
+        return;
+      }
+      resolve(response);
+    });
+  });
+
   window.GM_xmlhttpRequest = args => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
       args?.onerror?.({ error: 'Extension runtime unavailable' });

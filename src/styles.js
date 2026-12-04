@@ -61,6 +61,8 @@
     .fuo-quiz .fuo-submit-btn:enabled:hover{background:#0e7490;border-color:#67e8f9}
     .fuo-quiz .fuo-ai-trigger{background:#fafafa;color:#18181b;border-color:#fafafa}
     .fuo-quiz .fuo-ai-trigger:enabled:hover{background:#e4e4e7;color:#18181b}
+    .fuo-quiz .fuo-google-ai-btn{background:#172554;color:#dbeafe;border-color:#3b82f6}
+    .fuo-quiz .fuo-google-ai-btn:enabled:hover{background:#1e3a8a;border-color:#60a5fa}
     .fuo-quiz [role=status]{flex-basis:100%;text-align:left;color:#dbe6f5;min-height:1.3em;font-size:13px;overflow-wrap:anywhere}
     .fuo-quiz .fuo-multi-hint{flex-basis:100%;font-size:12px;color:#fde68a;background:#202023;border-left:2px solid #fbbf24;padding:6px 10px;border-radius:4px}
     .fuo-quiz .fuo-multi-hint[hidden]{display:none}
@@ -129,6 +131,12 @@
     .fuo-exam-summary{flex-basis:100%;display:flex;flex-direction:column;gap:8px;padding:12px;background:#202023;border:1px solid #3f3f46;border-radius:10px;font-size:13px;color:#e4e4e7}
     .fuo-exam-wrong-list{display:flex;flex-wrap:wrap;gap:6px}
     .fuo-backup-note{font-size:13px;line-height:1.5;color:#d4d4d8;padding:8px 10px;background:#202023;border:1px solid #3f3f46;border-radius:8px}
+    .fuo-ai-bridge{box-sizing:border-box;flex-basis:100%;width:100%;min-width:0;display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:#202023;border:1px solid #2e2e33;border-radius:8px;color:#d4d4d8}
+    .fuo-ai-bridge-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+    .fuo-ai-bridge-head{margin:0;font-size:11px;font-weight:650;letter-spacing:.02em;text-transform:uppercase;color:#a1a1aa}
+    .fuo-ai-bridge-actions{display:flex;flex-wrap:wrap;gap:6px}
+    .fuo-quiz .fuo-ai-bridge-btn{min-height:24px;padding:2px 8px;font-size:11px;font-weight:600;border-radius:6px}
+    .fuo-ai-bridge-text{margin:0;max-height:110px;overflow-y:auto;font:400 11px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#d4d4d8;white-space:pre-wrap;overflow-wrap:anywhere}
     @media(max-width:480px){.fuo-quiz{padding:10px 12px}.fuo-quiz .fuo-ai-result{padding:12px}.fuo-settings-dialog{padding:14px;gap:10px}.fuo-settings-row>input,.fuo-settings-row>select{flex-basis:100%}.fuo-settings-row>button{flex:1 1 auto}.fuo-settings-footer{justify-content:stretch}.fuo-settings-footer>button{flex:1 1 0}}
     @keyframes fuo-reveal{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
     @media(prefers-reduced-motion:reduce){.fuo-quiz button,.fuo-settings-dialog button{transition:none}.fuo-quiz .fuo-ai-result,.fuo-settings-dialog{animation:none}}

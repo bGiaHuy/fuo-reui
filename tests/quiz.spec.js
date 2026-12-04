@@ -749,16 +749,157 @@ test('extension gm-shim hydrates chrome.storage.local and runs shared core.js', 
 test('extension manifest and userscript Greasy Fork metadata are valid', async () => {
   const manifest = JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8'));
   expect(manifest.manifest_version).toBe(3);
-  expect(manifest.version).toBe('4.0.0');
+  expect(manifest.version).toBe('4.1.0');
   expect(manifest.content_scripts[0].js).toEqual(['core.js', 'gm-shim.js']);
   expect(manifest.content_scripts[0].matches).toEqual(['https://fuoverflow.com/*']);
+  expect(manifest.content_scripts[1]).toEqual({ matches: ['https://www.google.com/search*'], js: ['google-ai.js'], run_at: 'document_idle' });
   expect(manifest.host_permissions).toContain('https://cdn.fuoverflow.com/*');
+  expect(manifest.host_permissions).toContain('https://www.google.com/*');
   expect(fs.existsSync('extension/icons/icon128.png')).toBe(true);
-  expect(script).toContain('@version      4.0.0');
+  expect(script).toContain('@version      4.1.0');
   expect(script).toContain('@license      MIT');
   expect(script).toContain('@match        https://fuoverflow.com/*');
   expect(script).toContain('@connect      cdn.fuoverflow.com');
   expect(script).toContain('@description  ');
+});
+
+test('Google AI button sends handoff in extension mode, obeys Q shortcut and disables during exam', async ({ page }) => {
+  const p = await fixture(page, { counts: { A: 2, B: 0, C: 0, D: 0 }, totalVoters: 2 });
+  await page.evaluate(() => {
+    window.handoffs = [];
+    window.__fuoOpenGoogleAI = async payload => {
+      window.handoffs.push(payload);
+      return { ok: true, tabId: 42 };
+    };
+  });
+  await expect(p.locator('strong')).toContainText('Q1 · Chọn một đáp án');
+  await pollOption(page, 'B').click();
+  await expect(p).toContainText('Sai');
+  await page.locator('aside[aria-label="Thảo luận về ảnh"] h2').first().click({ force: true });
+  await page.keyboard.press('q');
+  await expect(p).toContainText('Đã mở Google AI Mode và nạp câu hỏi');
+  const sent = await page.evaluate(() => window.handoffs[0]);
+  expect(sent.imageDataUrl).toMatch(/^data:image\/png;base64,/);
+  expect(sent.questionTitle).toBe('Q1');
+  expect(sent.prompt).toContain('Mình đang chọn B');
+
+  await page.evaluate(() => { window.prompt = () => '15'; });
+  await p.getByRole('button', { name: 'Thi thử', exact: true }).click();
+  await expect(p.getByRole('button', { name: 'Google AI', exact: true })).toBeDisabled();
+});
+
+test('Google AI button copies PNG and opens Google AI Mode in userscript fallback mode', async ({ page }) => {
+  const p = await fixture(page, { counts: { A: 2, B: 0, C: 0, D: 0 }, totalVoters: 2 });
+  await page.evaluate(() => {
+    window.openedUrls = [];
+    window.copiedTypes = [];
+    window.open = (url, target, features) => {
+      window.openedUrls.push({ url, target, features });
+      return null;
+    };
+    window.ClipboardItem = class {
+      constructor(items) { this.items = items; }
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        write: async items => {
+          for (const item of items) window.copiedTypes.push(...Object.keys(item.items));
+        }
+      }
+    });
+  });
+  await p.getByRole('button', { name: 'Google AI', exact: true }).click();
+  await expect(p).toContainText('Đã copy ảnh câu hỏi và mở Google AI Mode');
+  expect(await page.evaluate(() => window.openedUrls[0])).toEqual({
+    url: 'https://www.google.com/search?udm=50',
+    target: 'fuo-google-ai',
+    features: 'noopener'
+  });
+  expect(await page.evaluate(() => window.copiedTypes)).toEqual(['image/png']);
+});
+
+test('google-ai content script attaches image, fills prompt, strips fuo_ai and ignores normal searches', async ({ page }) => {
+  const googleAiScript = fs.readFileSync('extension/google-ai.js', 'utf8');
+  await page.route('https://www.google.com/**', route => route.fulfill({ contentType: 'text/html', body: '<html><body></body></html>' }));
+
+  // Normal search without udm=50&fuo_ai=1 must do nothing
+  await page.goto('https://www.google.com/search?q=normal+query');
+  await page.evaluate(() => {
+    window.storageData = {
+      fuoGoogleAIHandoff: {
+        imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        mimeType: 'image/png',
+        prompt: 'Should not inject',
+        questionTitle: 'Q1',
+        createdAt: Date.now()
+      }
+    };
+    window.chrome = {
+      storage: {
+        local: {
+          get: (_k, cb) => cb({ ...window.storageData }),
+          remove: k => delete window.storageData[k]
+        }
+      }
+    };
+    document.body.innerHTML = '<textarea aria-label="Ask anything"></textarea>';
+  });
+  await page.addScriptTag({ content: googleAiScript });
+  await expect(page.locator('textarea')).toHaveValue('');
+  expect(await page.evaluate(() => Boolean(window.storageData.fuoGoogleAIHandoff))).toBe(true);
+
+  // Handoff URL udm=50&fuo_ai=1 must consume handoff, strip fuo_ai, attach file, and fill prompt
+  await page.goto('https://www.google.com/search?udm=50&fuo_ai=1');
+  await page.evaluate(() => {
+    window.storageData = {
+      fuoGoogleAIHandoff: {
+        imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        mimeType: 'image/png',
+        prompt: 'Giải câu hỏi trắc nghiệm trong ảnh này.',
+        questionTitle: 'Q8',
+        createdAt: Date.now()
+      }
+    };
+    window.chrome = {
+      storage: {
+        local: {
+          get: (_k, cb) => cb({ ...window.storageData }),
+          remove: k => delete window.storageData[k]
+        }
+      }
+    };
+    window.fileChanged = false;
+    document.body.innerHTML = '<form><input type="file" accept="image/*"><textarea aria-label="Hỏi bất cứ điều gì"></textarea></form>';
+    document.querySelector('input[type="file"]').addEventListener('change', () => { window.fileChanged = true; });
+  });
+  await page.addScriptTag({ content: googleAiScript });
+  await expect(page.locator('textarea')).toHaveValue('Giải câu hỏi trắc nghiệm trong ảnh này.');
+  await expect(page.locator('.fuo-google-ai-toast')).toContainText('Đã nạp Q8 vào Google AI Mode');
+  expect(await page.evaluate(() => location.search)).toBe('?udm=50');
+  expect(await page.evaluate(() => window.fileChanged)).toBe(true);
+  expect(await page.evaluate(() => document.querySelector('input[type="file"]').files[0]?.name)).toBe('question.png');
+  expect(await page.evaluate(() => Boolean(window.storageData.fuoGoogleAIHandoff))).toBe(false);
+});
+
+test('extension popup activates on /media/* pages as well as /threads/*', async ({ page }) => {
+  const popupScript = fs.readFileSync('extension/popup.js', 'utf8');
+  await page.setContent('<p id="hint"></p><div id="list"></div>');
+  await page.evaluate(() => {
+    window.chrome = {
+      tabs: {
+        query: (_q, cb) => cb([{ id: 7, url: 'https://fuoverflow.com/media/q8-webp.138424/' }]),
+        sendMessage: (_id, msg, cb) => {
+          if (msg.type === 'FUO_LIST_COMMANDS') cb({ commands: ['Xuất CSV câu sai / đánh dấu'] });
+          else cb();
+        }
+      },
+      runtime: {}
+    };
+  });
+  await page.addScriptTag({ content: popupScript });
+  await expect(page.locator('#hint')).toHaveText('Thao tác nhanh trên đề đang mở:');
+  await expect(page.locator('#list button')).toHaveText('Xuất CSV câu sai / đánh dấu');
 });
 
 test('panel mutations do not trigger infinite re-render loop', async ({ page }) => {
@@ -770,4 +911,132 @@ test('panel mutations do not trigger infinite re-render loop', async ({ page }) 
   });
   await page.waitForTimeout(200);
   expect(await page.evaluate(() => window.__mutCount)).toBe(0);
+});
+
+test('AI context bridge reuses fallback OCR output in visible main DOM without duplicate Tesseract calls or spoilers', async ({ page }) => {
+  const rawOcr = 'Question 1: What is SQL?\nA. Structured Query Language\nB. Simple Query Language';
+  const p = await fixture(page, {
+    index: 1,
+    total: 2,
+    counts: { A: 0, B: 0, C: 0, D: 0 },
+    totalVoters: 0,
+    imgSrc: 'https://fuoverflow.com/Q1.png'
+  }, { text: rawOcr });
+
+  const bridge = p.locator('section#fuo-ai-context-bridge.fuo-ai-bridge');
+  await expect(bridge).toBeVisible();
+  await expect(bridge.locator('h3')).toHaveText('AI Context Bridge');
+  const pre = bridge.locator('pre.fuo-ai-bridge-text');
+  await expect(pre).toContainText('[AI_CONTEXT_BRIDGE]');
+  await expect(pre).toContainText('Source: FUOverflow');
+  await expect(pre).toContainText('Question: 1/2');
+  await expect(pre).toContainText('OCR Status: Ready');
+  await expect(pre).toContainText(rawOcr);
+  await expect(pre).toContainText('[/AI_CONTEXT_BRIDGE]');
+  expect(await page.evaluate(() => ocrCalls)).toBe(1);
+
+  const info = await bridge.evaluate(el => {
+    const cs = getComputedStyle(el);
+    return {
+      hiddenAttr: el.hasAttribute('hidden'),
+      display: cs.display,
+      visibility: cs.visibility,
+      inShadowDom: el.getRootNode() instanceof ShadowRoot,
+      count: document.querySelectorAll('.fuo-ai-bridge').length
+    };
+  });
+  expect(info.hiddenAttr).toBe(false);
+  expect(info.display).not.toBe('none');
+  expect(info.visibility).not.toBe('hidden');
+  expect(info.inShadowDom).toBe(false);
+  expect(info.count).toBe(1);
+
+  await page.evaluate(() => {
+    const stray = document.createElement('section');
+    stray.className = 'fuo-ai-bridge';
+    stray.textContent = 'STALE_DUPLICATE';
+    document.body.append(stray);
+  });
+  await p.getByRole('button', { name: 'OCR câu này' }).or(p.getByRole('button', { name: 'Đã OCR' })).click();
+  expect(await page.evaluate(() => ocrCalls)).toBe(1);
+});
+
+test('AI context bridge syncs on navigation, handles async OCR, prevents stale results and duplicate elements', async ({ page }) => {
+  const p = await fixture(page, {
+    index: 1,
+    total: 3,
+    counts: { A: 2, B: 0, C: 0, D: 0 },
+    totalVoters: 2,
+    fuoAi: 'Đáp án: A\nGiải thích bí mật.',
+    comments: ['A'],
+    imgSrc: 'https://fuoverflow.com/Q1.png'
+  });
+
+  await page.evaluate(() => {
+    const outputs = {
+      'https://fuoverflow.com/Q1.png': { text: 'Q1 OCR Text\nA. Alpha\nB. Beta', delay: 20 },
+      'https://fuoverflow.com/Q2.png': { text: 'Q2 STALE OCR TEXT', delay: 260 },
+      'https://fuoverflow.com/Q3.png': { text: 'Q3 FRESH OCR TEXT\nA. Gamma\nB. Delta', delay: 20 }
+    };
+    window.fetch = async url => ({ ok: true, blob: async () => new Blob([String(url)], { type: 'image/png' }) });
+    window.Tesseract.createWorker = async () => ({
+      recognize: async dataUrl => {
+        window.ocrCalls++;
+        const src = typeof dataUrl === 'string' && dataUrl.includes(',') ? atob(dataUrl.split(',')[1]) : '';
+        const entry = outputs[src] || { text: 'Unknown', delay: 0 };
+        await new Promise(r => setTimeout(r, entry.delay));
+        return { data: { text: entry.text } };
+      },
+      terminate: async () => {}
+    });
+  });
+
+  const bridge = p.locator('section#fuo-ai-context-bridge.fuo-ai-bridge');
+  const pre = bridge.locator('pre.fuo-ai-bridge-text');
+
+  // Auto OCR starts off when community votes exist; no OCR ran and no spoilers leaked.
+  await expect(pre).toContainText('Question: 1/3');
+  await expect(pre).toContainText('OCR Status: Idle');
+  expect(await page.evaluate(() => ocrCalls)).toBe(0);
+  expect(await pre.textContent()).not.toContain('Giải thích bí mật');
+  expect(await pre.textContent()).not.toContain('Đáp án: A');
+
+  // Enable Auto OCR -> runs Q1 OCR and persists preference.
+  await bridge.getByRole('button', { name: 'Tự động OCR: Tắt' }).click();
+  await expect(bridge.getByRole('button', { name: 'Tự động OCR: Bật' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(pre).toContainText('OCR Status: Ready');
+  await expect(pre).toContainText('Q1 OCR Text');
+  expect(await page.evaluate(() => gmStore.fuoAiBridgeAutoOcr)).toBe(true);
+
+  // Inject stray duplicate and navigate to Q2 (slow OCR) -> Q1 text clears immediately.
+  await page.evaluate(() => {
+    const dup = document.createElement('section');
+    dup.className = 'fuo-ai-bridge';
+    dup.textContent = 'DUPLICATE_STALE';
+    document.body.append(dup);
+    setSlide({ index: 2, total: 3, pushState: true, imgSrc: 'https://fuoverflow.com/Q2.png', counts: { A: 1, B: 0, C: 0, D: 0 }, totalVoters: 1 });
+  });
+  await expect(pre).toContainText('Question: 2/3');
+  await expect(pre).not.toContainText('Q1 OCR Text');
+  await expect(page.locator('.fuo-ai-bridge')).toHaveCount(1);
+
+  // Quickly navigate to Q3 before Q2 OCR resolves; wait past Q2's delay and ensure Q2 never overwrites Q3.
+  await page.evaluate(() => {
+    setSlide({ index: 3, total: 3, pushState: true, imgSrc: 'https://fuoverflow.com/Q3.png', counts: { A: 1, B: 0, C: 0, D: 0 }, totalVoters: 1 });
+  });
+  await expect(pre).toContainText('Question: 3/3');
+  await expect(pre).toContainText('Q3 FRESH OCR TEXT');
+  await page.waitForTimeout(320);
+  await expect(pre).toContainText('Q3 FRESH OCR TEXT');
+  await expect(pre).not.toContainText('Q2 STALE OCR TEXT');
+  await expect(page.locator('.fuo-ai-bridge')).toHaveCount(1);
+
+  // Navigate back to Q1 -> reuses cached OCR without extra OCR call.
+  const callsBeforeBack = await page.evaluate(() => ocrCalls);
+  await page.evaluate(() => {
+    setSlide({ index: 1, total: 3, pushState: true, imgSrc: 'https://fuoverflow.com/Q1.png', counts: { A: 2, B: 0, C: 0, D: 0 }, totalVoters: 2 });
+  });
+  await expect(pre).toContainText('Question: 1/3');
+  await expect(pre).toContainText('Q1 OCR Text');
+  expect(await page.evaluate(() => ocrCalls)).toBe(callsBeforeBack);
 });

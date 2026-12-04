@@ -12,8 +12,8 @@
 </p>
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js"><img src="https://img.shields.io/badge/Cài_đặt_Userscript-v4.0.0-00485B?style=for-the-badge&logo=tampermonkey&logoColor=white" alt="Cài đặt Userscript"></a>
-  <a href="https://github.com/bGiaHuy/fuo-reui/actions"><img src="https://img.shields.io/badge/Playwright-60_Passed-brightgreen?style=for-the-badge&logo=playwright&logoColor=white" alt="Playwright Test Suite"></a>
+  <a href="https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js"><img src="https://img.shields.io/badge/Cài_đặt_Userscript-v4.1.0-00485B?style=for-the-badge&logo=tampermonkey&logoColor=white" alt="Cài đặt Userscript"></a>
+  <a href="https://github.com/bGiaHuy/fuo-reui/actions"><img src="https://img.shields.io/badge/Playwright-68_Passed-brightgreen?style=for-the-badge&logo=playwright&logoColor=white" alt="Playwright Test Suite"></a>
   <a href="#8-giới-hạn-và-tích-hợp"><img src="https://img.shields.io/badge/AI_BYOK-DeepSeek_|_OpenAI_|_Claude_|_Gemini_|_Ollama-blueviolet?style=for-the-badge" alt="AI Multi-provider"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License MIT"></a>
 </p>
@@ -86,7 +86,7 @@ Người dùng cuối chỉ cần trình duyệt có Tampermonkey (hoặc cài t
 ### Bước 2: Cài Userscript
 
 <p>
-  <a href="https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js"><img src="https://img.shields.io/badge/Cài_đặt_ngay-fuo--reui.user.js_(v4.0.0)-00485B?style=for-the-badge&logo=tampermonkey&logoColor=white" alt="Cài đặt fuo-reui.user.js"></a>
+  <a href="https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js"><img src="https://img.shields.io/badge/Cài_đặt_ngay-fuo--reui.user.js_(v4.1.0)-00485B?style=for-the-badge&logo=tampermonkey&logoColor=white" alt="Cài đặt fuo-reui.user.js"></a>
 </p>
 
 1. Bấm nút **Cài đặt ngay** ở trên để mở file userscript trên nhánh `main`.
@@ -116,7 +116,7 @@ Mở Dashboard Tampermonkey → **Create a new script**, thay nội dung mặc �
 | Tiêu chí | Chi tiết |
 | :--- | :--- |
 | **Nền tảng hỗ trợ** | Chrome, Edge, Brave, Firefox, Safari, Opera qua **Tampermonkey** / **Violentmonkey**, hoặc cài trực tiếp bản **Extension (Manifest V3)**. |
-| **Trạng thái** | **v4.0.0** — hỗ trợ giao diện Next.js mới của FUOverflow (cả lightbox `/threads/*` và trang `/media/*`), tự kiểm tra cập nhật qua Tampermonkey, đã kiểm thử **60 ca Playwright** trên desktop (`1280×800`) và mobile (`390×844`). |
+| **Trạng thái** | **v4.1.0** — hỗ trợ giao diện Next.js mới của FUOverflow (cả lightbox `/threads/*` và trang `/media/*`), mở nhanh Google Search AI Mode (`udm=50`), tự kiểm tra cập nhật qua Tampermonkey, đã kiểm thử **68 ca Playwright** trên desktop (`1280×800`) và mobile (`390×844`). |
 | **License** | Mã nguồn mở theo **[MIT License](./LICENSE)**. |
 | **Link bản mới nhất** | [`fuo-reui.user.js` trên nhánh `main`](https://raw.githubusercontent.com/bGiaHuy/fuo-reui/main/fuo-reui.user.js). |
 
@@ -139,6 +139,7 @@ Sau khi FUOverflow chuyển sang nền tảng mới, mỗi ảnh câu hỏi có 
   2. **FUO AI (bình luận ghim)** miễn phí trên trang khi cộng đồng chưa có phiếu hoặc hòa phiếu.
   3. **BYOK AI** (DeepSeek, OpenAI, Anthropic Claude, Google Gemini, OpenRouter hoặc endpoint cục bộ Ollama/LM Studio) khi cả cộng đồng lẫn FUO AI đều chưa có đáp án.
 - **Tự mở kết quả sau khi trả lời & đối chiếu AI:** Tự hiển thị lại tỷ lệ poll, FUO AI và bình luận ngay sau khi chấm (có lưu ý khi FUO AI hoặc BYOK AI khác đáp án cộng đồng), kèm nút bật/tắt thủ công bất kỳ lúc nào.
+- **Mở nhanh Google Search AI Mode (`udm=50`):** Bấm **Google AI** (phím `Q`) để gửi ảnh câu hỏi hiện tại sang Chế độ AI của Google Search. Ở bản **Extension MV3**, tiện ích tự tái sử dụng 1 tab `google.com/search?udm=50`, gắn ảnh và điền sẵn prompt tiếng Việt (kèm lựa chọn hiện tại của bạn để kiểm tra); ở bản **Userscript**, script copy ảnh PNG vào clipboard và mở Google AI Mode để dán nhanh bằng `Ctrl+V`.
 - **Nhận diện loại câu hỏi qua OCR & cache bền vững:** Khi chưa có bình luận hay poll để suy luận, Tesseract.js (`eng+vie`) đọc ảnh từ `cdn.fuoverflow.com` để phân biệt chọn một / chọn nhiều và lưu cache (`fuoOcrTypeCache`).
 - **Thi thử bấm giờ, vòng ôn tập, thanh tiến độ & xuất dữ liệu:** Lưu tiến độ gom theo **Bài viết gốc** (`/threads/...`), hỗ trợ **Thi thử** (1–300 phút), **Vòng ôn tập**, nhảy nhanh tới **Câu sai / Câu gắn sao**, phím tắt bàn phím, xuất **CSV**, **Anki (`.tsv`)** và **Sao lưu / Khôi phục JSON**.
 
@@ -163,6 +164,7 @@ flowchart LR
 - **`Làm lại`**: Xóa lựa chọn/kết quả hiện tại và che lại poll/bình luận để tự làm lại (giữ nguyên dấu sao và lịch sử câu đã sai).
 - **`Hiện kết quả & bình luận` / `Ẩn kết quả & bình luận`**: Bật/tắt thủ công phần thống kê poll, card FUO AI và bình luận.
 - **`Xem đáp án AI`**: Gọi nhà cung cấp AI (BYOK) đang chọn để giải thích chi tiết (hỗ trợ công thức KaTeX).
+- **`Google AI`**: Gửi ảnh câu hỏi (và đáp án bạn đang chọn nếu có) sang **Google Search AI Mode** (`google.com/search?udm=50`); bản Extension tự nạp ảnh và prompt vào ô nhập, bản Userscript copy ảnh vào clipboard để dán nhanh bằng `Ctrl+V`.
 - **`Cài đặt AI`**: Đổi nhà cung cấp, Base URL, loại tương thích, đặt API key, tải `/models` và chỉnh mức `Thinking`.
 - **`☆ Đánh dấu` / `★ Đã đánh dấu`**: Gắn/bỏ dấu sao câu cần ôn.
 - **`Xuất CSV`**: Tải `<tên đề>_cau-can-on.csv` (script cũng tự xuất 1 lần khi làm xong câu cuối cùng).
@@ -178,6 +180,7 @@ flowchart LR
 | `R` | **Làm lại** câu hiện tại |
 | `S` | Gắn hoặc bỏ **Đánh dấu sao** |
 | `M` | **Hiện / Ẩn kết quả & bình luận** |
+| `Q` | Mở câu hỏi trong **Google Search AI Mode** |
 | `I` (hoặc `E` khi có dưới 5 phương án) | **Xem đáp án AI** |
 
 *(Phím tắt tự tắt khi đang mở hộp thoại hoặc khi con trỏ nằm trong ô nhập chữ như khung bình luận.)*
@@ -198,14 +201,14 @@ flowchart LR
 
 - **Lưu trữ cục bộ:** Tiến độ câu sai, dấu sao (`fuoReview:/threads/...`), cache OCR (`fuoOcrTypeCache`), cấu hình AI (`fuoAIConfig`) và API key (`fuoAIKeys`) lưu hoàn toàn cục bộ trong Tampermonkey hoặc `chrome.storage.local` của extension.
 - **Bảo vệ API Key:** Key chỉ nhập qua `prompt()`, không ghi vào DOM, `<input>`, `localStorage`, `sessionStorage`, `console.*` hay file CSV/JSON sao lưu; tự xóa nếu bạn đổi `Base URL` sang `origin` khác; mọi lỗi đều qua bộ lọc `[REDACTED]`.
-- **Dữ liệu gửi ra ngoài:** Việc chấm theo poll cộng đồng và card **FUO AI** chạy hoàn toàn cục bộ. Script chỉ gửi ảnh câu hỏi và lựa chọn hiện tại ra ngoài tới endpoint AI bạn cấu hình (`anonymous: true`, không kèm cookie) khi dùng tính năng BYOK AI.
+- **Dữ liệu gửi ra ngoài:** Việc chấm theo poll cộng đồng và card **FUO AI** chạy hoàn toàn cục bộ. Script chỉ gửi ảnh câu hỏi và lựa chọn hiện tại ra ngoài tới endpoint AI bạn cấu hình (`anonymous: true`, không kèm cookie) khi dùng tính năng BYOK AI, hoặc truyền ảnh/prompt qua trình duyệt sang `google.com/search?udm=50` khi bạn chủ động bấm **Google AI** (Extension dùng `chrome.storage.local` tạm thời trong 30 giây rồi xóa ngay).
 
 ---
 
 ## 10. Thông tin cho người đóng góp
 
 - **Công nghệ & cấu trúc mã nguồn:** Mã nguồn tách module trong `src/` (`meta.js`, `state.js`, `styles.js`, `ai-config.js`, `ai-client.js`, `ui.js`), build bằng `scripts/build.js` ra [`fuo-reui.user.js`](./fuo-reui.user.js) và [`extension/core.js`](./extension/core.js). Phụ thuộc runtime: Tesseract.js `5.1.1`, KaTeX `0.19.1`; kiểm thử: Playwright `1.56.1`.
-- **Build & chạy kiểm thử tự động (60 ca trên Desktop và Mobile):**
+- **Build & chạy kiểm thử tự động (68 ca trên Desktop và Mobile):**
   ```sh
   git clone https://github.com/bGiaHuy/fuo-reui.git
   cd fuo-reui

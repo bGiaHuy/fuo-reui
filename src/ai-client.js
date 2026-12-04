@@ -172,18 +172,33 @@
   }
 
   const typeCache = new Map();
+  const ocrTextCache = new Map();
+  const ocrTextValues = new Map();
   let ocrWorker;
   let ocrQueue = Promise.resolve();
-  function classifyImage(image) {
+
+  function cleanOcrText(raw) {
+    return String(raw || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map(line => line.replace(/[ \t]+$/g, ''))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function getCachedOcrText(image) {
+    const url = image?.src;
+    if (!url) return null;
+    const cacheKey = stableImageURL(url) || url;
+    return ocrTextValues.has(cacheKey) ? ocrTextValues.get(cacheKey) : null;
+  }
+
+  function recognizeImageText(image) {
     const url = image?.src;
     if (!url) return Promise.reject(new Error('Ảnh chưa tải xong.'));
     const cacheKey = stableImageURL(url) || url;
-    if (typeCache.has(cacheKey)) return typeCache.get(cacheKey);
-    if (persistedOcrCache[cacheKey]) {
-      const hit = Promise.resolve(persistedOcrCache[cacheKey]);
-      typeCache.set(cacheKey, hit);
-      return hit;
-    }
+    if (ocrTextCache.has(cacheKey)) return ocrTextCache.get(cacheKey);
     const task = ocrQueue.then(async () => {
       if (!ocrWorker) {
         ocrWorker = Promise.resolve().then(() => Tesseract.createWorker('eng+vie', 1, {
@@ -201,17 +216,49 @@
         });
         const payload = await prepareImagePayload(image);
         const { data } = await ocrTimeout(worker.recognize(payload.dataUrl));
-        const detected = multipleInstruction(data.text || '') ? 'multiple' : 'single';
+        const text = cleanOcrText(data?.text || '');
+        const detected = multipleInstruction(text) ? 'multiple' : 'single';
         rememberOcrType(cacheKey, detected);
-        return detected;
+        ocrTextValues.set(cacheKey, text);
+        if (!typeCache.has(cacheKey)) typeCache.set(cacheKey, Promise.resolve(detected));
+        return text;
       } catch (error) {
         ocrWorker = null;
         if (worker) Promise.resolve(worker.terminate()).catch(() => {});
         throw new Error('Không OCR được ảnh. Bấm Thử lại phân loại.');
       }
     });
-    typeCache.set(cacheKey, task);
+    ocrTextCache.set(cacheKey, task);
     ocrQueue = task.catch(() => {});
+    task.catch(() => { if (ocrTextCache.get(cacheKey) === task) ocrTextCache.delete(cacheKey); });
+    return task;
+  }
+
+  function classifyImage(image, hooks) {
+    const url = image?.src;
+    if (!url) return Promise.reject(new Error('Ảnh chưa tải xong.'));
+    const cacheKey = stableImageURL(url) || url;
+    if (typeCache.has(cacheKey)) {
+      if (ocrTextValues.has(cacheKey)) hooks?.onSuccess?.(ocrTextValues.get(cacheKey));
+      return typeCache.get(cacheKey);
+    }
+    if (persistedOcrCache[cacheKey]) {
+      const hit = Promise.resolve(persistedOcrCache[cacheKey]);
+      typeCache.set(cacheKey, hit);
+      return hit;
+    }
+    hooks?.onStart?.();
+    const task = recognizeImageText(image).then(
+      text => {
+        hooks?.onSuccess?.(text);
+        return multipleInstruction(text) ? 'multiple' : 'single';
+      },
+      error => {
+        hooks?.onError?.(error);
+        throw error;
+      }
+    );
+    typeCache.set(cacheKey, task);
     task.catch(() => { if (typeCache.get(cacheKey) === task) typeCache.delete(cacheKey); });
     return task;
   }
@@ -294,8 +341,69 @@
     return {
       dataUrl,
       mimeType: blob.type.toLowerCase(),
-      base64: dataUrl.slice(commaIndex + 1)
+      base64: dataUrl.slice(commaIndex + 1),
+      blob
     };
+  }
+
+  function buildGoogleAIPrompt(selected) {
+    const base = 'Giải câu hỏi trắc nghiệm trong ảnh này. Nêu rõ đáp án đúng (chữ cái A–H) và giải thích ngắn gọn bằng tiếng Việt.';
+    if (!selected) return base;
+    return base + ' Mình đang chọn ' + [...selected].join(',') + ' — hãy kiểm tra xem đúng hay sai và giải thích lý do.';
+  }
+
+  async function blobToPngBlob(blob) {
+    if (!blob || blob.type === 'image/png') return blob;
+    try {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = url;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 1;
+        canvas.height = img.naturalHeight || 1;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        return png || blob;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      return blob;
+    }
+  }
+
+  async function copyImageToClipboard(imagePayload) {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') return false;
+    try {
+      const pngBlob = await blobToPngBlob(imagePayload.blob);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function openInGoogleAIMode(target, submission) {
+    const imagePayload = await prepareImagePayload(target.image);
+    const selected = normalize(submission?.selected || '');
+    const prompt = buildGoogleAIPrompt(selected);
+    const copied = await copyImageToClipboard(imagePayload);
+    if (typeof window.__fuoOpenGoogleAI === 'function') {
+      await window.__fuoOpenGoogleAI({
+        imageDataUrl: imagePayload.dataUrl,
+        mimeType: imagePayload.mimeType,
+        prompt,
+        questionTitle: target.title || ''
+      });
+      return { mode: 'extension', copied };
+    }
+    window.open('https://www.google.com/search?udm=50', 'fuo-google-ai', 'noopener');
+    return { mode: 'userscript', copied };
   }
 
   function buildChatMessages(imagePayload, selectionText) {
@@ -822,7 +930,7 @@
     return votes;
   }
 
-  async function classifyQuestion(poll, humanVotes, fuoAi, image) {
+  async function classifyQuestion(poll, humanVotes, fuoAi, image, hooks) {
     const totalOptionVotes = poll ? poll.options.reduce((sum, o) => sum + o.communityCount, 0) : 0;
     const hasMultiEvidence = Boolean(
       humanVotes.some(v => v.length > 1) ||
@@ -835,7 +943,7 @@
     if ((poll && poll.communityTotalVoters > 0) || humanVotes.length > 0 || fuoAi?.answer) {
       return 'single';
     }
-    return classifyImage(image);
+    return classifyImage(image, hooks);
   }
 
   function resolveCommunityAnswer(type, poll, humanVotes) {

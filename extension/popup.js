@@ -5,8 +5,16 @@ const list = document.getElementById('list');
 
 chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
   const tab = tabs && tabs[0];
-  if (!tab || !tab.id || !/^https:\/\/fuoverflow\.com\/threads\//.test(tab.url || '')) {
-    hint.innerHTML = 'Mở một bài viết đề thi tại <a href="https://fuoverflow.com/" target="_blank" rel="noreferrer">fuoverflow.com/threads/…</a> để dùng bảng luyện đề.';
+  if (!tab || !tab.id || !/^https:\/\/fuoverflow\.com\//.test(tab.url || '')) {
+    hint.textContent = '';
+    const text1 = document.createTextNode('Mở một bài viết hoặc ảnh đề thi tại ');
+    const link = document.createElement('a');
+    link.href = 'https://fuoverflow.com/';
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    link.textContent = 'fuoverflow.com/threads/… hoặc /media/…';
+    const text2 = document.createTextNode(' để dùng bảng luyện đề.');
+    hint.append(text1, link, text2);
     return;
   }
 

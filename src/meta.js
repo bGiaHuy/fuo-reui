@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FUOverflow — Luyện đề
 // @namespace    fuoverflow-quiz-local
-// @version      4.0.0
-// @description  Luyện đề trắc nghiệm ngay trong trình xem ảnh mới của FUOverflow: ẩn tỷ lệ bình chọn và FUO AI để tự làm, chấm cộng đồng / FUO AI / BYOK AI, thi thử bấm giờ, vòng ôn tập và xuất CSV/Anki/JSON.
+// @version      4.1.0
+// @description  Luyện đề trắc nghiệm ngay trong trình xem ảnh mới của FUOverflow: ẩn tỷ lệ bình chọn và FUO AI để tự làm, chấm cộng đồng / FUO AI / BYOK AI, mở nhanh Google Search AI Mode, thi thử bấm giờ, vòng ôn tập và xuất CSV/Anki/JSON.
 // @author       Gia Huy Bùi, Phùng Xuân Bách, thanh huy
 // @license      MIT
 // @homepageURL  https://github.com/bGiaHuy/fuo-reui

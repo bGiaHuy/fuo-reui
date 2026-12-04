@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FUOverflow — Luyện đề
 // @namespace    fuoverflow-quiz-local
-// @version      4.0.0
-// @description  Luyện đề trắc nghiệm ngay trong trình xem ảnh mới của FUOverflow: ẩn tỷ lệ bình chọn và FUO AI để tự làm, chấm cộng đồng / FUO AI / BYOK AI, thi thử bấm giờ, vòng ôn tập và xuất CSV/Anki/JSON.
+// @version      4.1.0
+// @description  Luyện đề trắc nghiệm ngay trong trình xem ảnh mới của FUOverflow: ẩn tỷ lệ bình chọn và FUO AI để tự làm, chấm cộng đồng / FUO AI / BYOK AI, mở nhanh Google Search AI Mode, thi thử bấm giờ, vòng ôn tập và xuất CSV/Anki/JSON.
 // @author       Gia Huy Bùi, Phùng Xuân Bách, thanh huy
 // @license      MIT
 // @homepageURL  https://github.com/bGiaHuy/fuo-reui
@@ -550,6 +550,8 @@
     .fuo-quiz .fuo-submit-btn:enabled:hover{background:#0e7490;border-color:#67e8f9}
     .fuo-quiz .fuo-ai-trigger{background:#fafafa;color:#18181b;border-color:#fafafa}
     .fuo-quiz .fuo-ai-trigger:enabled:hover{background:#e4e4e7;color:#18181b}
+    .fuo-quiz .fuo-google-ai-btn{background:#172554;color:#dbeafe;border-color:#3b82f6}
+    .fuo-quiz .fuo-google-ai-btn:enabled:hover{background:#1e3a8a;border-color:#60a5fa}
     .fuo-quiz [role=status]{flex-basis:100%;text-align:left;color:#dbe6f5;min-height:1.3em;font-size:13px;overflow-wrap:anywhere}
     .fuo-quiz .fuo-multi-hint{flex-basis:100%;font-size:12px;color:#fde68a;background:#202023;border-left:2px solid #fbbf24;padding:6px 10px;border-radius:4px}
     .fuo-quiz .fuo-multi-hint[hidden]{display:none}
@@ -618,6 +620,12 @@
     .fuo-exam-summary{flex-basis:100%;display:flex;flex-direction:column;gap:8px;padding:12px;background:#202023;border:1px solid #3f3f46;border-radius:10px;font-size:13px;color:#e4e4e7}
     .fuo-exam-wrong-list{display:flex;flex-wrap:wrap;gap:6px}
     .fuo-backup-note{font-size:13px;line-height:1.5;color:#d4d4d8;padding:8px 10px;background:#202023;border:1px solid #3f3f46;border-radius:8px}
+    .fuo-ai-bridge{box-sizing:border-box;flex-basis:100%;width:100%;min-width:0;display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:#202023;border:1px solid #2e2e33;border-radius:8px;color:#d4d4d8}
+    .fuo-ai-bridge-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+    .fuo-ai-bridge-head{margin:0;font-size:11px;font-weight:650;letter-spacing:.02em;text-transform:uppercase;color:#a1a1aa}
+    .fuo-ai-bridge-actions{display:flex;flex-wrap:wrap;gap:6px}
+    .fuo-quiz .fuo-ai-bridge-btn{min-height:24px;padding:2px 8px;font-size:11px;font-weight:600;border-radius:6px}
+    .fuo-ai-bridge-text{margin:0;max-height:110px;overflow-y:auto;font:400 11px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#d4d4d8;white-space:pre-wrap;overflow-wrap:anywhere}
     @media(max-width:480px){.fuo-quiz{padding:10px 12px}.fuo-quiz .fuo-ai-result{padding:12px}.fuo-settings-dialog{padding:14px;gap:10px}.fuo-settings-row>input,.fuo-settings-row>select{flex-basis:100%}.fuo-settings-row>button{flex:1 1 auto}.fuo-settings-footer{justify-content:stretch}.fuo-settings-footer>button{flex:1 1 0}}
     @keyframes fuo-reveal{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
     @media(prefers-reduced-motion:reduce){.fuo-quiz button,.fuo-settings-dialog button{transition:none}.fuo-quiz .fuo-ai-result,.fuo-settings-dialog{animation:none}}
@@ -1836,18 +1844,33 @@
   }
 
   const typeCache = new Map();
+  const ocrTextCache = new Map();
+  const ocrTextValues = new Map();
   let ocrWorker;
   let ocrQueue = Promise.resolve();
-  function classifyImage(image) {
+
+  function cleanOcrText(raw) {
+    return String(raw || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map(line => line.replace(/[ \t]+$/g, ''))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function getCachedOcrText(image) {
+    const url = image?.src;
+    if (!url) return null;
+    const cacheKey = stableImageURL(url) || url;
+    return ocrTextValues.has(cacheKey) ? ocrTextValues.get(cacheKey) : null;
+  }
+
+  function recognizeImageText(image) {
     const url = image?.src;
     if (!url) return Promise.reject(new Error('Ảnh chưa tải xong.'));
     const cacheKey = stableImageURL(url) || url;
-    if (typeCache.has(cacheKey)) return typeCache.get(cacheKey);
-    if (persistedOcrCache[cacheKey]) {
-      const hit = Promise.resolve(persistedOcrCache[cacheKey]);
-      typeCache.set(cacheKey, hit);
-      return hit;
-    }
+    if (ocrTextCache.has(cacheKey)) return ocrTextCache.get(cacheKey);
     const task = ocrQueue.then(async () => {
       if (!ocrWorker) {
         ocrWorker = Promise.resolve().then(() => Tesseract.createWorker('eng+vie', 1, {
@@ -1865,17 +1888,49 @@
         });
         const payload = await prepareImagePayload(image);
         const { data } = await ocrTimeout(worker.recognize(payload.dataUrl));
-        const detected = multipleInstruction(data.text || '') ? 'multiple' : 'single';
+        const text = cleanOcrText(data?.text || '');
+        const detected = multipleInstruction(text) ? 'multiple' : 'single';
         rememberOcrType(cacheKey, detected);
-        return detected;
+        ocrTextValues.set(cacheKey, text);
+        if (!typeCache.has(cacheKey)) typeCache.set(cacheKey, Promise.resolve(detected));
+        return text;
       } catch (error) {
         ocrWorker = null;
         if (worker) Promise.resolve(worker.terminate()).catch(() => {});
         throw new Error('Không OCR được ảnh. Bấm Thử lại phân loại.');
       }
     });
-    typeCache.set(cacheKey, task);
+    ocrTextCache.set(cacheKey, task);
     ocrQueue = task.catch(() => {});
+    task.catch(() => { if (ocrTextCache.get(cacheKey) === task) ocrTextCache.delete(cacheKey); });
+    return task;
+  }
+
+  function classifyImage(image, hooks) {
+    const url = image?.src;
+    if (!url) return Promise.reject(new Error('Ảnh chưa tải xong.'));
+    const cacheKey = stableImageURL(url) || url;
+    if (typeCache.has(cacheKey)) {
+      if (ocrTextValues.has(cacheKey)) hooks?.onSuccess?.(ocrTextValues.get(cacheKey));
+      return typeCache.get(cacheKey);
+    }
+    if (persistedOcrCache[cacheKey]) {
+      const hit = Promise.resolve(persistedOcrCache[cacheKey]);
+      typeCache.set(cacheKey, hit);
+      return hit;
+    }
+    hooks?.onStart?.();
+    const task = recognizeImageText(image).then(
+      text => {
+        hooks?.onSuccess?.(text);
+        return multipleInstruction(text) ? 'multiple' : 'single';
+      },
+      error => {
+        hooks?.onError?.(error);
+        throw error;
+      }
+    );
+    typeCache.set(cacheKey, task);
     task.catch(() => { if (typeCache.get(cacheKey) === task) typeCache.delete(cacheKey); });
     return task;
   }
@@ -1958,8 +2013,69 @@
     return {
       dataUrl,
       mimeType: blob.type.toLowerCase(),
-      base64: dataUrl.slice(commaIndex + 1)
+      base64: dataUrl.slice(commaIndex + 1),
+      blob
     };
+  }
+
+  function buildGoogleAIPrompt(selected) {
+    const base = 'Giải câu hỏi trắc nghiệm trong ảnh này. Nêu rõ đáp án đúng (chữ cái A–H) và giải thích ngắn gọn bằng tiếng Việt.';
+    if (!selected) return base;
+    return base + ' Mình đang chọn ' + [...selected].join(',') + ' — hãy kiểm tra xem đúng hay sai và giải thích lý do.';
+  }
+
+  async function blobToPngBlob(blob) {
+    if (!blob || blob.type === 'image/png') return blob;
+    try {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = url;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 1;
+        canvas.height = img.naturalHeight || 1;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        return png || blob;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      return blob;
+    }
+  }
+
+  async function copyImageToClipboard(imagePayload) {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') return false;
+    try {
+      const pngBlob = await blobToPngBlob(imagePayload.blob);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function openInGoogleAIMode(target, submission) {
+    const imagePayload = await prepareImagePayload(target.image);
+    const selected = normalize(submission?.selected || '');
+    const prompt = buildGoogleAIPrompt(selected);
+    const copied = await copyImageToClipboard(imagePayload);
+    if (typeof window.__fuoOpenGoogleAI === 'function') {
+      await window.__fuoOpenGoogleAI({
+        imageDataUrl: imagePayload.dataUrl,
+        mimeType: imagePayload.mimeType,
+        prompt,
+        questionTitle: target.title || ''
+      });
+      return { mode: 'extension', copied };
+    }
+    window.open('https://www.google.com/search?udm=50', 'fuo-google-ai', 'noopener');
+    return { mode: 'userscript', copied };
   }
 
   function buildChatMessages(imagePayload, selectionText) {
@@ -2486,7 +2602,7 @@
     return votes;
   }
 
-  async function classifyQuestion(poll, humanVotes, fuoAi, image) {
+  async function classifyQuestion(poll, humanVotes, fuoAi, image, hooks) {
     const totalOptionVotes = poll ? poll.options.reduce((sum, o) => sum + o.communityCount, 0) : 0;
     const hasMultiEvidence = Boolean(
       humanVotes.some(v => v.length > 1) ||
@@ -2499,7 +2615,7 @@
     if ((poll && poll.communityTotalVoters > 0) || humanVotes.length > 0 || fuoAi?.answer) {
       return 'single';
     }
-    return classifyImage(image);
+    return classifyImage(image, hooks);
   }
 
   function resolveCommunityAnswer(type, poll, humanVotes) {
@@ -2619,6 +2735,55 @@
   function isEditableTarget(target) {
     if (!(target instanceof HTMLElement)) return false;
     return Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
+  }
+
+  let aiBridgeAutoOcr = Boolean(GM_getValue('fuoAiBridgeAutoOcr', false));
+
+  function setAIBridgeAutoOcr(enabled) {
+    aiBridgeAutoOcr = Boolean(enabled);
+    GM_setValue('fuoAiBridgeAutoOcr', aiBridgeAutoOcr);
+  }
+
+  function formatBridgeQuestionLabel(q) {
+    if (!q) return '';
+    if (q.index && q.total) return q.index + '/' + q.total;
+    if (q.index) return String(q.index);
+    return q.title || '';
+  }
+
+  const AI_BRIDGE_STATUS_LABELS = Object.freeze({
+    idle: 'Idle',
+    loading: 'Loading',
+    ready: 'Ready',
+    empty: 'Empty',
+    error: 'Error'
+  });
+
+  function buildAIContextBridgeText(q, submission) {
+    const questionLabel = formatBridgeQuestionLabel(q);
+    const statusKey = submission?.ocrBusy ? 'loading' : (submission?.ocrStatus || 'idle');
+    const statusLabel = AI_BRIDGE_STATUS_LABELS[statusKey] || 'Idle';
+    let bodyText = '';
+    if (statusKey === 'ready' && submission?.ocrText) {
+      bodyText = submission.ocrText;
+    } else if (statusKey === 'loading') {
+      bodyText = 'Running OCR on current question image...';
+    } else if (statusKey === 'empty') {
+      bodyText = 'OCR completed, but no readable text was detected.';
+    } else if (statusKey === 'error') {
+      bodyText = submission?.ocrError || 'OCR failed. Click "OCR câu này" to retry.';
+    } else {
+      bodyText = 'OCR has not run for this question yet. Click "OCR câu này" or enable "Tự động OCR".';
+    }
+    return [
+      '[AI_CONTEXT_BRIDGE]',
+      'Source: FUOverflow',
+      'Question: ' + (questionLabel || 'Unknown'),
+      'OCR Status: ' + statusLabel,
+      '',
+      bodyText,
+      '[/AI_CONTEXT_BRIDGE]'
+    ].join('\n');
   }
 
   function orderedReviewKeys(examInfo, predicate) {
@@ -2812,11 +2977,41 @@
     ai.type = 'button';
     ai.textContent = 'Xem đáp án AI';
     ai.title = 'Xem đáp án và lời giải AI (I)';
+    const googleAiBtn = document.createElement('button');
+    googleAiBtn.className = 'fuo-google-ai-btn';
+    googleAiBtn.type = 'button';
+    googleAiBtn.textContent = 'Google AI';
+    googleAiBtn.title = 'Mở câu hỏi bằng Chế độ AI của Google Search (Q)';
     const aiSettings = document.createElement('button');
     aiSettings.className = 'fuo-ai-settings-btn';
     aiSettings.type = 'button';
     aiSettings.textContent = 'Cài đặt AI';
     aiSettings.onclick = () => openAISettingsModal(aiSettings);
+    const aiBridge = document.createElement('section');
+    aiBridge.id = 'fuo-ai-context-bridge';
+    aiBridge.className = 'fuo-ai-bridge';
+    aiBridge.setAttribute('aria-label', 'AI Context Bridge');
+    const aiBridgeTop = document.createElement('div');
+    aiBridgeTop.className = 'fuo-ai-bridge-top';
+    const aiBridgeHeading = document.createElement('h3');
+    aiBridgeHeading.className = 'fuo-ai-bridge-head';
+    aiBridgeHeading.textContent = 'AI Context Bridge';
+    const aiBridgeActions = document.createElement('div');
+    aiBridgeActions.className = 'fuo-ai-bridge-actions';
+    const ocrRunBtn = document.createElement('button');
+    ocrRunBtn.type = 'button';
+    ocrRunBtn.className = 'fuo-ai-bridge-btn';
+    ocrRunBtn.title = 'Chạy OCR cho ảnh câu hỏi hiện tại để AI đọc được nội dung';
+    const ocrAutoBtn = document.createElement('button');
+    ocrAutoBtn.type = 'button';
+    ocrAutoBtn.className = 'fuo-ai-bridge-btn';
+    ocrAutoBtn.title = 'Tự động OCR mỗi khi chuyển câu hỏi';
+    aiBridgeActions.append(ocrRunBtn, ocrAutoBtn);
+    aiBridgeTop.append(aiBridgeHeading, aiBridgeActions);
+    const aiBridgePre = document.createElement('pre');
+    aiBridgePre.className = 'fuo-ai-bridge-text';
+    aiBridge.append(aiBridgeTop, aiBridgePre);
+
     const aiResult = document.createElement('div');
     aiResult.className = 'fuo-ai-result';
     aiResult.tabIndex = 0;
@@ -3191,10 +3386,34 @@
       jumpRow.hidden = jumpWrongBtn.hidden && jumpStarredBtn.hidden && jumpReviewBtn.hidden;
     }
 
+    function renderAIContextBridge() {
+      if (!ctx.sidebar.isConnected) return;
+      for (const el of document.querySelectorAll('.fuo-ai-bridge')) {
+        if (el !== aiBridge) el.remove();
+      }
+      const nextAutoText = aiBridgeAutoOcr ? 'Tự động OCR: Bật' : 'Tự động OCR: Tắt';
+      if (ocrAutoBtn.textContent !== nextAutoText) ocrAutoBtn.textContent = nextAutoText;
+      setAttrIfChanged(ocrAutoBtn, 'aria-pressed', String(aiBridgeAutoOcr));
+
+      const ocrBusy = Boolean(state?.ocrBusy);
+      const ocrDone = Boolean(state && (state.ocrStatus === 'ready' || state.ocrStatus === 'empty'));
+      const nextRunText = ocrBusy ? 'Đang OCR…' : (ocrDone ? 'Đã OCR' : 'OCR câu này');
+      if (ocrRunBtn.textContent !== nextRunText) ocrRunBtn.textContent = nextRunText;
+      const nextRunDisabled = Boolean(!state || !question || ocrBusy);
+      if (ocrRunBtn.disabled !== nextRunDisabled) ocrRunBtn.disabled = nextRunDisabled;
+
+      const nextText = question ? buildAIContextBridgeText(question, state) : '';
+      if (aiBridgePre.textContent !== nextText) {
+        aiBridgePre.textContent = nextText;
+      }
+    }
+
     function render() {
+      if (!ctx.sidebar.isConnected) return;
       attachPanel();
       panel.hidden = !state;
       if (!state || !question) {
+        renderAIContextBridge();
         syncNativeDOM();
         return;
       }
@@ -3209,6 +3428,7 @@
       renderExamSummary();
       renderReviewBar();
       renderProgress();
+      renderAIContextBridge();
 
       multiHint.hidden = !( !examMode.active && state.type === 'multiple' && !nativeMultiOn && !state.answer );
       if (!multiHint.hidden) {
@@ -3229,6 +3449,8 @@
       reset.disabled = Boolean(state.busy || state.aiBusy || (!state.selected && !state.answer));
       ai.disabled = Boolean(examMode.active || state.busy || state.aiBusy);
       ai.textContent = state.aiBusy ? 'Đang hỏi ' + getActiveProvider().name + '…' : 'Xem đáp án AI';
+      googleAiBtn.disabled = Boolean(examMode.active || state.busy || state.googleAiBusy);
+      googleAiBtn.textContent = state.googleAiBusy ? 'Đang mở Google AI…' : 'Google AI';
       examButton.hidden = examMode.active;
 
       aiResult.hidden = examMode.active || !state.aiText;
@@ -3331,6 +3553,30 @@
       }
     };
 
+    googleAiBtn.onclick = async () => {
+      const target = currentQuestion(ctx);
+      if (!state || !target || target.key !== question.key || examMode.active || state.busy || state.googleAiBusy) return;
+      const submission = state;
+      submission.googleAiBusy = true;
+      submission.message = 'Đang gửi câu hỏi sang Google AI Mode…';
+      render();
+      try {
+        const res = await openInGoogleAIMode(target, submission);
+        if (res.mode === 'extension') {
+          submission.message = 'Đã mở Google AI Mode và nạp câu hỏi (nhấn Ctrl+V nếu ảnh chưa tự gắn).';
+        } else {
+          submission.message = res.copied
+            ? 'Đã copy ảnh câu hỏi và mở Google AI Mode — nhấn Ctrl+V để dán.'
+            : 'Đã mở Google AI Mode (trình duyệt không cho copy ảnh tự động).';
+        }
+      } catch (error) {
+        submission.message = error.message || 'Không mở được Google AI Mode.';
+      } finally {
+        submission.googleAiBusy = false;
+        if (state === submission) render();
+      }
+    };
+
     reset.onclick = () => {
       if (!state) return;
       state.selected = '';
@@ -3399,8 +3645,59 @@
       return { poll, fuoAi, humanVotes };
     }
 
+    function hydrateOcrFromCache(target, submission) {
+      if (!target || !submission) return false;
+      const cached = getCachedOcrText(target.image);
+      if (cached === null) return false;
+      submission.ocrText = cached;
+      submission.ocrError = '';
+      submission.ocrStatus = cached ? 'ready' : 'empty';
+      return true;
+    }
+
+    async function runBridgeOcr(target, submission) {
+      if (!target || !submission || submission.ocrBusy) return;
+      if (hydrateOcrFromCache(target, submission)) {
+        if (state === submission && question?.key === target.key) render();
+        return;
+      }
+      const runId = ++submission.ocrRunId;
+      submission.ocrBusy = true;
+      submission.ocrError = '';
+      submission.ocrStatus = 'loading';
+      if (state === submission && question?.key === target.key) render();
+      try {
+        const text = await recognizeImageText(target.image);
+        if (submission.ocrRunId !== runId) return;
+        submission.ocrText = text;
+        submission.ocrError = '';
+        submission.ocrStatus = text ? 'ready' : 'empty';
+      } catch (error) {
+        if (submission.ocrRunId !== runId) return;
+        submission.ocrStatus = 'error';
+        submission.ocrError = error?.message || 'Không OCR được ảnh.';
+      } finally {
+        if (submission.ocrRunId === runId) submission.ocrBusy = false;
+        if (ctx.sidebar.isConnected && state === submission && question?.key === target.key) render();
+      }
+    }
+
+    ocrRunBtn.onclick = () => {
+      if (!question || !state || state.ocrBusy) return;
+      runBridgeOcr(question, state);
+    };
+
+    ocrAutoBtn.onclick = () => {
+      setAIBridgeAutoOcr(!aiBridgeAutoOcr);
+      render();
+      if (aiBridgeAutoOcr && question && state && !state.ocrBusy && state.ocrStatus !== 'ready' && state.ocrStatus !== 'empty' && !isPollLoading(ctx.sidebar)) {
+        runBridgeOcr(question, state);
+      }
+    };
+
     async function prepare(target, submission) {
       if (!target || !submission || submission.busy) return;
+      hydrateOcrFromCache(target, submission);
       submission.busy = true;
       submission.typeError = false;
       submission.message = 'Đang phân loại câu hỏi…';
@@ -3409,8 +3706,31 @@
         const ready = await waitForQuestionReady(ctx, target);
         if (!ready) throw new Error('Bình luận chưa tải xong. Bấm Thử lại phân loại.');
         const { poll, fuoAi, humanVotes } = captureBaseline(submission, true);
-        submission.type = await classifyQuestion(poll, humanVotes, fuoAi, target.image);
+        submission.type = await classifyQuestion(poll, humanVotes, fuoAi, target.image, {
+          onStart() {
+            submission.ocrBusy = true;
+            submission.ocrError = '';
+            submission.ocrStatus = 'loading';
+            if (state === submission && question?.key === target.key) render();
+          },
+          onSuccess(text) {
+            submission.ocrBusy = false;
+            submission.ocrError = '';
+            submission.ocrText = text;
+            submission.ocrStatus = text ? 'ready' : 'empty';
+            if (state === submission && question?.key === target.key) render();
+          },
+          onError(error) {
+            submission.ocrBusy = false;
+            submission.ocrStatus = 'error';
+            submission.ocrError = error?.message || 'Không OCR được ảnh.';
+            if (state === submission && question?.key === target.key) render();
+          }
+        });
         submission.message = '';
+        if (aiBridgeAutoOcr && question?.key === target.key && !submission.ocrBusy && submission.ocrStatus !== 'ready' && submission.ocrStatus !== 'empty') {
+          runBridgeOcr(target, submission);
+        }
       } catch (error) {
         submission.typeError = true;
         submission.message = error.message || 'Không phân loại được câu hỏi.';
@@ -3488,7 +3808,7 @@
     }, true);
 
     panel.hidden = true;
-    panel.append(title, examBar, examSummary, reviewBar, progressBox, multiHint, submit, retry, reset, commentsBtn, ai, aiSettings, star, exportButton, backupButton, examButton, status, aiResult);
+    panel.append(title, examBar, examSummary, reviewBar, progressBox, multiHint, submit, retry, reset, commentsBtn, ai, googleAiBtn, aiSettings, star, exportButton, backupButton, examButton, status, aiBridge, aiResult);
     attachPanel();
 
     function onQuizKeyDown(event) {
@@ -3538,6 +3858,9 @@
       } else if (upper === 'M' && !commentsBtn.disabled) {
         event.preventDefault();
         commentsBtn.click();
+      } else if (upper === 'Q' && !googleAiBtn.disabled) {
+        event.preventDefault();
+        googleAiBtn.click();
       } else if ((upper === 'I' || (upper === 'E' && pollOpts.length < 5)) && !ai.disabled) {
         event.preventDefault();
         ai.click();
@@ -3577,6 +3900,7 @@
           message: '',
           busy: false,
           aiBusy: false,
+          googleAiBusy: false,
           aiText: '',
           aiSolution: null,
           aiPending: null,
@@ -3589,12 +3913,21 @@
           retrying: false,
           baselinePoll: null,
           fuoAi: null,
-          humanVotes: []
+          humanVotes: [],
+          ocrBusy: false,
+          ocrStatus: 'idle',
+          ocrText: '',
+          ocrError: '',
+          ocrRunId: 0
         });
       }
       state = question ? attempts.get(question.key) : null;
+      if (question && state) hydrateOcrFromCache(question, state);
       render();
       if (state && !state.type && !state.busy) prepare(question, state);
+      else if (question && state && aiBridgeAutoOcr && !state.ocrBusy && state.ocrStatus !== 'ready' && state.ocrStatus !== 'empty' && !isPollLoading(ctx.sidebar)) {
+        runBridgeOcr(question, state);
+      }
     };
   }
 

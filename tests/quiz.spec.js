@@ -17,7 +17,7 @@ async function fixture(page, spec = {}, opts = {}) {
     window.GM_registerMenuCommand = () => {};
     window.fetch = async url => {
       if (opts.corsFailCdn && String(url).includes('cdn.fuoverflow.com')) throw new TypeError('CORS blocked');
-      return { ok: true, blob: async () => new Blob(['test'], { type: 'image/png' }) };
+      return { ok: true, blob: async () => new Blob([opts.ocrByUrl ? String(url) : 'test'], { type: 'image/png' }) };
     };
     window.GM_xmlhttpRequest = args => {
       if ((args.method || 'POST').toUpperCase() === 'GET' && String(args.url).includes('cdn.fuoverflow.com')) {
@@ -42,8 +42,14 @@ async function fixture(page, spec = {}, opts = {}) {
     };
     window.Tesseract = {
       createWorker: async () => ({
-        recognize: async () => {
+        recognize: async dataUrl => {
           window.ocrCalls++;
+          if (opts.ocrByUrl) {
+            const src = typeof dataUrl === 'string' && dataUrl.includes(',') ? atob(dataUrl.split(',')[1]) : '';
+            const entry = opts.ocrByUrl[src] || { text: 'Unknown', delay: 0 };
+            await new Promise(r => setTimeout(r, entry.delay || 0));
+            return { data: { text: entry.text } };
+          }
           await new Promise(r => setTimeout(r, opts.ocrDelay || 0));
           if (opts.ocrError) throw Error('OCR');
           return { data: { text: opts.text || 'Select one answer' } };
@@ -382,7 +388,7 @@ test('SPA slide navigation groups review under parent thread and auto-exports CS
   expect(csv).toContain('Q1');
   expect(csv).toContain('"B","A"');
   expect(csv).toContain('/threads/aig202c-su26-fe.7263/');
-  expect(await page.evaluate(() => Object.keys(saved))).toEqual(['fuoReview:/threads/aig202c-su26-fe.7263/']);
+  expect(await page.evaluate(() => Object.keys(saved).filter(k => k.startsWith('fuoReview:')))).toEqual(['fuoReview:/threads/aig202c-su26-fe.7263/']);
 });
 
 test('standalone /media/* page mounts cleanly on mobile and desktop without horizontal overflow', async ({ page }) => {
@@ -453,7 +459,7 @@ test('persisted OCR cache skips Tesseract across visits and saves after grading'
     counts: { A: 0, B: 0, C: 0, D: 0 },
     totalVoters: 0,
     imgSrc: 'https://fuoverflow.com/Q1.png'
-  }, { store: { fuoOcrTypeCache: { 'https://fuoverflow.com/Q1.png': 'multiple' } } });
+  }, { store: { fuoOcrTypeCache: { 'https://fuoverflow.com/Q1.png': 'multiple' }, fuoAiBridgeAutoOcr: false } });
   await expect(p.locator('strong')).toContainText('Chọn nhiều đáp án');
   expect(await page.evaluate(() => ocrCalls)).toBe(0);
   await page.evaluate(() => setSlide({ index: 2, total: 2, pushState: true, imgSrc: 'https://fuoverflow.com/Q2.png', counts: { A: 0, B: 0, C: 0, D: 0 }, totalVoters: 0 }));
@@ -693,7 +699,7 @@ test('HTML line breaks preserve comment votes, exclude quotes, and deduplicate a
       { author: 'u1', text: 'B' },
       { author: 'u2', text: 'Có lẽ A hoặc B nhưng mình chưa chắc.' }
     ]
-  });
+  }, { store: { fuoAiBridgeAutoOcr: false } });
   await expect(p.locator('strong')).toContainText('Chọn nhiều đáp án');
   await pollOption(page, 'A').click();
   await pollOption(page, 'C').click();
@@ -905,6 +911,7 @@ test('extension popup activates on /media/* pages as well as /threads/*', async 
 test('panel mutations do not trigger infinite re-render loop', async ({ page }) => {
   const p = await fixture(page, { counts: { A: 2, B: 0, C: 0, D: 0 }, totalVoters: 2 });
   await expect(p.locator('strong')).toContainText('Q1 · Chọn một đáp án');
+  await expect(p.locator('.fuo-ai-bridge-text')).toContainText('OCR Status: Ready');
   await page.evaluate(() => {
     window.__mutCount = 0;
     new MutationObserver(() => window.__mutCount++).observe(document.querySelector('.fuo-quiz'), { subtree: true, childList: true, attributes: true });
@@ -970,43 +977,24 @@ test('AI context bridge syncs on navigation, handles async OCR, prevents stale r
     fuoAi: 'Đáp án: A\nGiải thích bí mật.',
     comments: ['A'],
     imgSrc: 'https://fuoverflow.com/Q1.png'
-  });
-
-  await page.evaluate(() => {
-    const outputs = {
+  }, {
+    ocrByUrl: {
       'https://fuoverflow.com/Q1.png': { text: 'Q1 OCR Text\nA. Alpha\nB. Beta', delay: 20 },
       'https://fuoverflow.com/Q2.png': { text: 'Q2 STALE OCR TEXT', delay: 260 },
       'https://fuoverflow.com/Q3.png': { text: 'Q3 FRESH OCR TEXT\nA. Gamma\nB. Delta', delay: 20 }
-    };
-    window.fetch = async url => ({ ok: true, blob: async () => new Blob([String(url)], { type: 'image/png' }) });
-    window.Tesseract.createWorker = async () => ({
-      recognize: async dataUrl => {
-        window.ocrCalls++;
-        const src = typeof dataUrl === 'string' && dataUrl.includes(',') ? atob(dataUrl.split(',')[1]) : '';
-        const entry = outputs[src] || { text: 'Unknown', delay: 0 };
-        await new Promise(r => setTimeout(r, entry.delay));
-        return { data: { text: entry.text } };
-      },
-      terminate: async () => {}
-    });
+    }
   });
 
   const bridge = p.locator('section#fuo-ai-context-bridge.fuo-ai-bridge');
   const pre = bridge.locator('pre.fuo-ai-bridge-text');
 
-  // Auto OCR starts off when community votes exist; no OCR ran and no spoilers leaked.
-  await expect(pre).toContainText('Question: 1/3');
-  await expect(pre).toContainText('OCR Status: Idle');
-  expect(await page.evaluate(() => ocrCalls)).toBe(0);
-  expect(await pre.textContent()).not.toContain('Giải thích bí mật');
-  expect(await pre.textContent()).not.toContain('Đáp án: A');
-
-  // Enable Auto OCR -> runs Q1 OCR and persists preference.
-  await bridge.getByRole('button', { name: 'Tự động OCR: Tắt' }).click();
+  // Auto OCR starts enabled by default, automatically populates Q1 OCR text, and leaks no spoilers.
   await expect(bridge.getByRole('button', { name: 'Tự động OCR: Bật' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(pre).toContainText('Question: 1/3');
   await expect(pre).toContainText('OCR Status: Ready');
   await expect(pre).toContainText('Q1 OCR Text');
-  expect(await page.evaluate(() => gmStore.fuoAiBridgeAutoOcr)).toBe(true);
+  expect(await pre.textContent()).not.toContain('Giải thích bí mật');
+  expect(await pre.textContent()).not.toContain('Đáp án: A');
 
   // Inject stray duplicate and navigate to Q2 (slow OCR) -> Q1 text clears immediately.
   await page.evaluate(() => {
@@ -1039,4 +1027,9 @@ test('AI context bridge syncs on navigation, handles async OCR, prevents stale r
   await expect(pre).toContainText('Question: 1/3');
   await expect(pre).toContainText('Q1 OCR Text');
   expect(await page.evaluate(() => ocrCalls)).toBe(callsBeforeBack);
+
+  // Toggling Auto OCR off persists preference.
+  await bridge.getByRole('button', { name: 'Tự động OCR: Bật' }).click();
+  await expect(bridge.getByRole('button', { name: 'Tự động OCR: Tắt' })).toHaveAttribute('aria-pressed', 'false');
+  expect(await page.evaluate(() => gmStore.fuoAiBridgeAutoOcr)).toBe(false);
 });

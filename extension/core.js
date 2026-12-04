@@ -2706,7 +2706,7 @@ window.__fuoStartCore = () => {
     return Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
   }
 
-  let aiBridgeAutoOcr = Boolean(GM_getValue('fuoAiBridgeAutoOcr', false));
+  let aiBridgeAutoOcr = Boolean(GM_getValue('fuoAiBridgeAutoOcr', true));
 
   function setAIBridgeAutoOcr(enabled) {
     aiBridgeAutoOcr = Boolean(enabled);
